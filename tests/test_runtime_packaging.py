@@ -145,6 +145,16 @@ def test_docker_build_creates_venv_at_its_final_path() -> None:
     assert "/build/.venv" not in dockerfile
 
 
+def test_native_permission_hardening_preserves_executable_scripts() -> None:
+    install = (ROOT / "install/hammerhead-karoo-mcp-install.sh").read_text()
+    update = (ROOT / "ct/hammerhead-karoo-mcp.sh").read_text()
+    for script in (install, update):
+        assert "chmod -R a=rX,u+w" in script
+        assert "chmod -R a=rX " not in script
+    assert 'chmod -R a=rX,u+w /opt/hammerhead-karoo-mcp "$UV_PYTHON_INSTALL_DIR"' in install
+    assert 'chmod -R a=rX,u+w "$app_dir" "$UV_PYTHON_INSTALL_DIR"' in update
+
+
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker is not installed")
 def test_docker_image_starts_and_serves_health() -> None:
     image = "karoo-mcp-regression:test"

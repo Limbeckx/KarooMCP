@@ -31,8 +31,7 @@ setup_alpine() {
  install -d -o hammerhead-karoo-mcp -g hammerhead-karoo-mcp -m 0700 /var/lib/hammerhead-karoo-mcp
  chmod 0700 /var/lib/hammerhead-karoo-mcp
  chown -R root:root /opt/hammerhead-karoo-mcp "$UV_PYTHON_INSTALL_DIR"
- chmod -R a=rX /opt/hammerhead-karoo-mcp "$UV_PYTHON_INSTALL_DIR"
- chmod 0755 /opt/hammerhead-karoo-mcp /opt/hammerhead-karoo-mcp/.venv /opt/hammerhead-karoo-mcp/.venv/bin
+ chmod -R a=rX,u+w /opt/hammerhead-karoo-mcp "$UV_PYTHON_INSTALL_DIR"
  msg_ok "Installed Hammerhead Karoo MCP"
 
  LXC_IP="$(ip -4 -o addr show dev eth0 | awk 'NR == 1 {split($4, address, "/"); print address[1]}')"

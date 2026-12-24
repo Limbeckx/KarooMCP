@@ -98,7 +98,7 @@ update_alpine() {
   rollback_update "Could not activate the Hammerhead Karoo MCP update"
   return 1
  fi
- if ! cd "$app_dir" || ! $STD uv sync --frozen --no-dev --no-editable --python 3.12 || ! chown -R root:root "$app_dir" "$UV_PYTHON_INSTALL_DIR" || ! chmod -R a=rX "$app_dir" "$UV_PYTHON_INSTALL_DIR" || ! chmod 0755 "$app_dir" "$app_dir/.venv" "$app_dir/.venv/bin" || ! chown root:root "$config_file" || ! chmod 0600 "$config_file"; then
+ if ! cd "$app_dir" || ! $STD uv sync --frozen --no-dev --no-editable --python 3.12 || ! chown -R root:root "$app_dir" "$UV_PYTHON_INSTALL_DIR" || ! chmod -R a=rX,u+w "$app_dir" "$UV_PYTHON_INSTALL_DIR" || ! chown root:root "$config_file" || ! chmod 0600 "$config_file"; then
   rollback_update "Could not install the Hammerhead Karoo MCP update"
   return 1
  fi

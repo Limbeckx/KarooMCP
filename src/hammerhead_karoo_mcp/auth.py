@@ -1,9 +1,11 @@
 """OAuth2 and private token persistence."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import secrets
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlencode
@@ -31,10 +33,22 @@ class TokenStore:
         payload = dict(token)
         if "expires_in" in payload:
             payload["expires_at"] = time.time() + int(payload["expires_in"])
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as handle:
-            json.dump(payload, handle)
-        os.chmod(self.path, 0o600)
+        temporary_name = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.path.parent,
+                prefix=f".{self.path.name}.", delete=False,
+            ) as handle:
+                temporary_name = handle.name
+                os.fchmod(handle.fileno(), 0o600)
+                json.dump(payload, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary_name, self.path)
+            temporary_name = None
+        finally:
+            if temporary_name is not None:
+                Path(temporary_name).unlink(missing_ok=True)
 
 
 class OAuthManager:
@@ -45,6 +59,7 @@ class OAuthManager:
         self.token_store = token_store
         self.http_client = http_client
         self._states: set[str] = set()
+        self._token_lock = asyncio.Lock()
 
     def authorization_url(self) -> str:
         state = secrets.token_urlsafe(32)
@@ -61,34 +76,36 @@ class OAuthManager:
     async def exchange_code(self, code: str, state: str) -> dict:
         if not self.consume_state(state):
             raise OAuthError("Invalid, expired, or already-used OAuth state")
-        token = await self._token_request({
-            "grant_type": "authorization_code",
-            "code": code,
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
-            "redirect_uri": self.redirect_uri,
-        })
-        self.token_store.save(token)
-        return token
-
-    async def access_token(self) -> str:
-        token = self.token_store.load()
-        if not token:
-            raise OAuthError("Not authorized; request an authorization URL first")
-        if float(token.get("expires_at", 0)) <= time.time() + 30:
-            refresh_token = token.get("refresh_token")
-            if not refresh_token:
-                raise OAuthError("Access token expired and no refresh token is available")
-            refreshed = await self._token_request({
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
+        async with self._token_lock:
+            token = await self._token_request({
+                "grant_type": "authorization_code",
+                "code": code,
                 "client_id": self.client_id,
                 "client_secret": self.client_secret,
+                "redirect_uri": self.redirect_uri,
             })
-            refreshed.setdefault("refresh_token", refresh_token)
-            self.token_store.save(refreshed)
-            token = refreshed
-        return str(token["access_token"])
+            self.token_store.save(token)
+            return token
+
+    async def access_token(self) -> str:
+        async with self._token_lock:
+            token = self.token_store.load()
+            if not token:
+                raise OAuthError("Not authorized; request an authorization URL first")
+            if float(token.get("expires_at", 0)) <= time.time() + 30:
+                refresh_token = token.get("refresh_token")
+                if not refresh_token:
+                    raise OAuthError("Access token expired and no refresh token is available")
+                refreshed = await self._token_request({
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": self.client_id,
+                    "client_secret": self.client_secret,
+                })
+                refreshed.setdefault("refresh_token", refresh_token)
+                self.token_store.save(refreshed)
+                token = refreshed
+            return str(token["access_token"])
 
     async def _token_request(self, form: dict[str, str]) -> dict:
         response = await self.http_client.post(f"{AUTH_BASE}/oauth/token", data=form)

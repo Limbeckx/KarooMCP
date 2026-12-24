@@ -135,4 +135,6 @@ Tests use mock HTTP transport for provider behavior and never contact Hammerhead
 
 ## Limitations
 
-Hammerhead accepts `.zwo` and `.fit`; this server generates and uploads ZWO only. Idempotency is local and exact-payload based, not a Hammerhead-supported idempotency key. There is no remote reconciliation or workout listing because the API contract provides no list/read endpoint.
+Hammerhead accepts `.zwo` and `.fit`; this server generates and uploads ZWO only. There is no remote reconciliation or workout listing because the API contract provides no list/read endpoint.
+
+Run only one server instance per data directory. Concurrent creates are serialized within that instance. Idempotency relies on a saved receipt for the exact date and payload; it cannot detect an upload Hammerhead accepted if the response or local receipt was lost.

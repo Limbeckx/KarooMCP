@@ -498,6 +498,39 @@ def test_setup_refuses_unattributed_state_without_changing_files(
     assert {path: path.read_bytes() for path in files} == files
 
 
+def test_backup_cleanup_failure_after_complete_restore_is_not_incomplete_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env_path = tmp_path / "service.env"
+    data_dir = tmp_path / "state"
+    argv = ["--non-interactive", "--ip", "192.0.2.25", "--env-file", str(env_path), "--data-dir", str(data_dir)]
+    run_setup(argv, environ={"HAMMERHEAD_CLIENT_ID": "old-client", "HAMMERHEAD_CLIENT_SECRET": "old-secret"}, stdout=StringIO())
+    previous_environment = env_path.read_bytes()
+    (data_dir / "tokens.json").write_text('{"access_token":"old-account-token"}')
+    (data_dir / "create-receipts.json").write_text('{"receipt":{"id":"old-account-workout"}}')
+
+    def fail_after_publish(*args, **kwargs):
+        write_environment(*args, **kwargs)
+        raise OSError("simulated failure after config publication")
+
+    monkeypatch.setattr(karoo_setup, "write_environment", fail_after_publish)
+    original_unlink = Path.unlink
+
+    def fail_cleanup(path: Path, *args, **kwargs):
+        if path.name == "previous.env" and path.parent.name.startswith(".account-backup-"):
+            raise OSError("simulated backup cleanup failure")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_cleanup)
+    with pytest.raises(OSError, match="after config publication"):
+        run_setup(argv, environ={"HAMMERHEAD_CLIENT_ID": "new-client", "HAMMERHEAD_CLIENT_SECRET": "new-secret"}, stdout=StringIO())
+    assert env_path.read_bytes() == previous_environment
+    assert (data_dir / "tokens.json").read_text() == '{"access_token":"old-account-token"}'
+    assert (data_dir / "create-receipts.json").read_text() == '{"receipt":{"id":"old-account-workout"}}'
+    [backup] = [path for path in data_dir.iterdir() if path.name.startswith(".account-backup-")]
+    assert (backup / "previous.env").is_file()
+
+
 def test_failed_state_cleanup_does_not_activate_new_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env_path = tmp_path / "service.env"
     data_dir = tmp_path / "state"
@@ -553,6 +586,26 @@ def test_failed_environment_switch_restores_original_account_files(tmp_path: Pat
             previous_stat.st_ino, previous_stat.st_uid, previous_stat.st_gid, previous_stat.st_mode,
         )
     assert set(data_dir.iterdir()) == {tokens, receipts}
+
+
+def test_incomplete_rollback_has_distinct_cli_exit_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail() -> int:
+        raise karoo_setup.AccountRollbackError("fixture recovery failure")
+
+    monkeypatch.setattr(karoo_setup, "run_setup", fail)
+    with pytest.raises(SystemExit) as error:
+        karoo_setup.main()
+    assert error.value.code == 3
+
+
+def test_ordinary_setup_error_keeps_cli_exit_code_two(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail() -> int:
+        raise karoo_setup.SetupError("ordinary fixture failure")
+
+    monkeypatch.setattr(karoo_setup, "run_setup", fail)
+    with pytest.raises(SystemExit) as error:
+        karoo_setup.main()
+    assert error.value.code == 2
 
 
 @pytest.mark.parametrize("restore_failure", ["environment", "receipts"])

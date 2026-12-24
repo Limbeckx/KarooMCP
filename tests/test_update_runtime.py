@@ -43,6 +43,9 @@ def run_update(
     config_mode: int = 0o600,
     revision: str = "",
     resolved_revision: str = COMMIT,
+    extra_config: str = "",
+    legacy_app: bool = False,
+    empty_managed_python: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     data_dir = data_dir or tmp_path / "state"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -50,8 +53,7 @@ def run_update(
     active_python = tmp_path / "opt/hammerhead-karoo-mcp/.venv/bin/python"
     active_python.parent.mkdir(parents=True, exist_ok=True)
     active_python.write_text(
-        '#!/bin/sh\nprintf "probe\\n" >>"$ROOT/runtime-probes"\n'
-        f'exec {shlex.quote(sys.executable)} "$@"\n'
+        '#!/bin/sh\nprintf "legacy-python-called\\n" >>"$ROOT/runtime-probes"\nexit 97\n'
     )
     active_python.chmod(0o755)
     if setup != "stale-backup":
@@ -66,6 +68,13 @@ def run_update(
         config.write_text("".join(f"export {name}={shlex.quote(value)}\n" for name, value in settings.items()))
         config.chmod(config_mode)
         (tmp_path / "expected-env").write_bytes(config.read_bytes())
+        if extra_config:
+            config.write_text(config.read_text() + extra_config)
+            (tmp_path / "expected-env").write_bytes(config.read_bytes())
+    if legacy_app:
+        legacy_setup = tmp_path / "opt/hammerhead-karoo-mcp/src/hammerhead_karoo_mcp/setup.py"
+        legacy_setup.parent.mkdir(parents=True)
+        legacy_setup.write_text("class SetupError(RuntimeError):\n    pass\n")
     harness = tmp_path / "run-update.sh"
     harness.write_text(
         r'''#!/usr/bin/env bash
@@ -77,6 +86,8 @@ SETUP=${3:-}
 mkdir -p "$ROOT/opt/hammerhead-karoo-mcp" "$ROOT/fixture"
 printf old >"$ROOT/opt/hammerhead-karoo-mcp/version"
 printf new >"$ROOT/fixture/version"
+mkdir -p "$ROOT/fixture/native"
+cp "$FIXTURE_PREFLIGHT" "$ROOT/fixture/native/update_preflight.py"
 chmod 0600 "$ROOT/fixture/version"
 if [[ $SETUP == stale-backup ]]; then
  printf only-recovery-copy >"$ROOT/opt/hammerhead-karoo-mcp.env.update-backup"
@@ -88,12 +99,22 @@ fi
 printf data >"$ROOT/data"
 mkdir -p "$ROOT/opt/hammerhead-karoo-mcp-python"
 printf '#!/bin/sh\nexit 0\n' >"$ROOT/opt/hammerhead-karoo-mcp-python/secondary-executable"
+mkdir -p "$ROOT/managed-python/bin"
+cp "$PYTHON_TEST_DOUBLE" "$ROOT/managed-python/bin/python3.12"
+chmod 0755 "$ROOT/managed-python/bin/python3.12"
 chmod 0001 "$ROOT/opt/hammerhead-karoo-mcp-python/secondary-executable"
 msg_info() { :; }
 msg_ok() { :; }
 msg_error() { printf 'ERROR: %s\n' "$*" >&2; }
 STD=""
-setup_uv() { :; }
+setup_uv() {
+  if [[ $FAILURE == empty-managed ]]; then
+    return 0
+  fi
+  mkdir -p "$UV_PYTHON_INSTALL_DIR/bin"
+  printf '#!/bin/sh\nexec %s "$@"\n' "$MANAGED_PYTHON_DOUBLE" >"$UV_PYTHON_INSTALL_DIR/bin/python3.12"
+  chmod 0755 "$UV_PYTHON_INSTALL_DIR/bin/python3.12"
+}
 run_contender() {
   local status=0
   (FAILURE=download; update_alpine) >"$ROOT/contender-out" 2>"$ROOT/contender-err" || status=$?
@@ -116,6 +137,12 @@ rm() {
 uv() {
   printf '%s\n' "$PWD" >>"$ROOT/uv-directories"
   [[ $FAILURE == uv ]] && return 42
+  if [[ ${1:-} == python && ${2:-} == install ]]; then
+    mkdir -p "$UV_PYTHON_INSTALL_DIR/bin"
+    printf '#!/bin/sh\nexec %s "$@"\n' "$MANAGED_PYTHON_DOUBLE" >"$UV_PYTHON_INSTALL_DIR/bin/python3.12"
+    chmod 0755 "$UV_PYTHON_INSTALL_DIR/bin/python3.12"
+    return
+  fi
   mkdir -p .venv/bin
   printf '#!/bin/sh\nexit 0\n' >.venv/bin/hammerhead-karoo-mcp
   chmod 0100 .venv/bin/hammerhead-karoo-mcp
@@ -205,6 +232,9 @@ update_alpine
     harness.chmod(harness.stat().st_mode | stat.S_IXUSR)
     env = os.environ.copy()
     env["ROOT"] = str(tmp_path)
+    env["FIXTURE_PREFLIGHT"] = str(ROOT / "native/update_preflight.py")
+    env["PYTHON_TEST_DOUBLE"] = sys.executable
+    env["MANAGED_PYTHON_DOUBLE"] = sys.executable
     env["EXPECTED_HEALTH_URL"] = health_url
     env["RESOLVED_REVISION"] = resolved_revision
     env["var_karoo_revision"] = revision
@@ -218,6 +248,36 @@ update_alpine
     )
 
 
+def test_update_does_not_execute_environment_file(tmp_path: Path) -> None:
+    marker = tmp_path / "environment-was-executed"
+    result = run_update(
+        tmp_path, load_update_function(tmp_path),
+        extra_config=f"touch {shlex.quote(str(marker))}\n",
+    )
+
+    assert result.returncode != 0
+    assert not marker.exists()
+    assert not (tmp_path / "service-calls").exists()
+
+
+def test_update_does_not_import_legacy_application(tmp_path: Path) -> None:
+    result = run_update(tmp_path, load_update_function(tmp_path), legacy_app=True)
+
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "runtime-probes").exists()
+
+
+def test_update_installs_managed_python_before_preflight(tmp_path: Path) -> None:
+    result = run_update(
+        tmp_path, load_update_function(tmp_path),
+        "empty-managed", empty_managed_python=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "opt/hammerhead-karoo-mcp/version").read_text() == "new"
+    assert (tmp_path / "opt/hammerhead-karoo-mcp-python/bin/python3.12").exists()
+
+
 def backups(tmp_path: Path) -> list[Path]:
     return list((tmp_path / "opt").glob("hammerhead-karoo-mcp.env.update-backup.*"))
 
@@ -228,7 +288,7 @@ def test_update_rejects_a_contender_before_it_touches_the_runtime(tmp_path: Path
     result = run_update(tmp_path, load_update_function(tmp_path, rendered=rendered), failure, revision=COMMIT)
 
     assert (tmp_path / "contender-status").read_text().strip() != "0"
-    assert (tmp_path / "runtime-probes").read_text().splitlines() == ["probe"]
+    assert not (tmp_path / "runtime-probes").exists()
     assert len((tmp_path / "source-calls").read_text().splitlines()) == 1
     assert "lock" in (tmp_path / "contender-err").read_text()
     assert (tmp_path / "lock-after-contender").read_text() == "retained\n"
@@ -324,7 +384,7 @@ def test_update_syncs_at_final_path_and_preserves_external_state(tmp_path: Path,
     active = tmp_path / "opt/hammerhead-karoo-mcp"
     assert (active / "version").read_text() == "new"
     assert (active / ".venv/bin/hammerhead-karoo-mcp").is_file()
-    assert (tmp_path / "uv-directories").read_text().splitlines() == [str(active)]
+    assert (tmp_path / "uv-directories").read_text().splitlines() == [str(tmp_path), str(active)]
     assert (tmp_path / "env").read_bytes() == (tmp_path / "expected-env").read_bytes()
     assert (tmp_path / "data").read_text() == "data"
     assert (tmp_path / "state/tokens.json").read_bytes() == b"persistent fixture state\n"
@@ -366,19 +426,37 @@ def test_update_rejects_invalid_listener_before_service_or_runtime_changes(tmp_p
     assert result.returncode != 0
     assert "HAMMERHEAD_HOST" in result.stderr or "HAMMERHEAD_PORT" in result.stderr
     assert not (tmp_path / "service-calls").exists()
-    assert not (tmp_path / "rm-calls").exists()
+    assert all(".new" in call for call in (tmp_path / "rm-calls").read_text().splitlines())
+    assert (tmp_path / "opt/hammerhead-karoo-mcp/version").read_text() == "old"
+    assert (tmp_path / "env").read_bytes() == (tmp_path / "expected-env").read_bytes()
+    assert (tmp_path / "data").read_text() == "data"
     assert not (tmp_path / "health-calls").exists()
 
 
-@pytest.mark.parametrize("runtime_suffix", ["", ".new", ".old", "-python"])
+@pytest.mark.parametrize("runtime_suffix", ["", "-python"])
 def test_update_refuses_data_in_replaceable_trees(tmp_path: Path, runtime_suffix: str) -> None:
     data_dir = tmp_path / f"opt/hammerhead-karoo-mcp{runtime_suffix}/data"
     result = run_update(tmp_path, load_update_function(tmp_path), data_dir=data_dir)
     assert result.returncode != 0
     assert "HAMMERHEAD_DATA_DIR" in result.stderr
     assert (data_dir / "tokens.json").read_bytes() == b"persistent fixture state\n"
-    assert not (tmp_path / "rm-calls").exists()
+    assert all(".new" in call for call in (tmp_path / "rm-calls").read_text().splitlines())
+    assert (tmp_path / "opt/hammerhead-karoo-mcp/version").read_text() == "old"
     assert not (tmp_path / "service-calls").exists()
+
+
+def test_update_refuses_data_equal_to_update_lock(tmp_path: Path) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("update_preflight", ROOT / "native/update_preflight.py")
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    config = tmp_path / "service.env"
+    lock = tmp_path / "opt/hammerhead-karoo-mcp.update-lock"
+    config.write_text(f"export HAMMERHEAD_DATA_DIR='{lock}'\n")
+    with pytest.raises(module.PreflightError, match="overlap"):
+        module.health_url(config, tmp_path / "app", tmp_path / "new", tmp_path / "old", tmp_path / "python", lock)
 
 
 def test_update_refuses_data_reached_through_a_symlink_to_runtime(tmp_path: Path) -> None:
@@ -484,7 +562,7 @@ def test_config_backup_failure_leaves_active_installation_untouched(tmp_path: Pa
     assert result.returncode != 0
     assert (tmp_path / "opt/hammerhead-karoo-mcp/version").read_text() == "old"
     assert (tmp_path / "env").read_bytes() == (tmp_path / "expected-env").read_bytes()
-    assert not (tmp_path / "uv-directories").exists()
+    assert (tmp_path / "uv-directories").read_text().splitlines() == [str(tmp_path)]
     assert "failure=configbackup" in (tmp_path / "config-reads").read_text()
     assert not backups(tmp_path)
 

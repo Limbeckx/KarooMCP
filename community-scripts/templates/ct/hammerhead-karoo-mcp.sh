@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 _CS_DEFAULT_URL="https://raw.githubusercontent.com/community-scripts/DevScripts/main"
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _cs_boot="${COMMUNITY_SCRIPTS_CORE_DIR:-$(dirname "${BASH_SOURCE[0]}")/../../core}/core/build.func"
 source "$_cs_boot" 2>/dev/null || source <(curl -fsSL "${COMMUNITY_SCRIPTS_CORE_URL:-https://raw.githubusercontent.com/community-scripts/core/main}/core/build.func")
 # Copyright (c) 2021-2026 community-scripts ORG
@@ -58,55 +59,6 @@ update_alpine() { (
   msg_error "The native environment file must be a regular, root-owned file not writable by others: $config_file"
   return 1
  fi
- # Read the same root-managed shell environment as OpenRC without exporting its secrets to the updater.
- if ! health_url="$(
-  unset HAMMERHEAD_HOST HAMMERHEAD_PORT HAMMERHEAD_DATA_DIR
-  set -a
-  source "$config_file" >/dev/null 2>&1 || exit 1
-  "$app_dir/.venv/bin/python" -I -S - "$app_dir" "$staging_dir" "$previous_dir" "$python_dir" <<'PY'
-import ipaddress
-import os
-import re
-import sys
-from pathlib import Path
-
-app = Path(sys.argv[1])
-if (app / ".env").exists() and not {"HAMMERHEAD_HOST", "HAMMERHEAD_PORT"} <= os.environ.keys():
-    sys.exit("Set HAMMERHEAD_HOST and HAMMERHEAD_PORT in the native environment file before updating")
-port = os.environ.get("HAMMERHEAD_PORT", "3001")
-if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
-    sys.exit("HAMMERHEAD_PORT must be a decimal port between 1 and 65535")
-host = os.environ.get("HAMMERHEAD_HOST", "0.0.0.0")
-try:
-    ip = ipaddress.ip_address(host)
-except ValueError:
-    label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
-    if len(host) > 253 or not re.fullmatch(rf"{label}(?:\.{label})*\.?", host) or re.fullmatch(r"[0-9.]+", host):
-        sys.exit("HAMMERHEAD_HOST must be an IPv4 address, IPv6 address, or hostname")
-else:
-    if ip.version == 6:
-        if ip.scope_id and not re.fullmatch(r"[A-Za-z0-9_.-]+", ip.scope_id):
-            sys.exit("HAMMERHEAD_HOST has an invalid IPv6 scope")
-        host = "[::1]" if ip.is_unspecified else f"[{str(ip).replace('%', '%25')}]"
-    else:
-        host = "127.0.0.1" if ip.is_unspecified else str(ip)
-
-data_dir = Path(os.environ.get("HAMMERHEAD_DATA_DIR", ""))
-if not data_dir.is_absolute() or data_dir != data_dir.resolve():
-    sys.exit("HAMMERHEAD_DATA_DIR must be an absolute path without symlinks or '..' for native updates")
-for path in map(Path, sys.argv[1:]):
-    if path.is_symlink():
-        sys.exit("Native runtime directories must not be symlinks")
-    runtime = path.resolve()
-    if data_dir.is_relative_to(runtime) or runtime.is_relative_to(data_dir):
-        sys.exit("HAMMERHEAD_DATA_DIR must not overlap any native runtime directory")
-print(f"http://{host}:{int(port)}/health")
-PY
- )" || [[ -z "$health_url" ]]; then
-  msg_error "Cannot verify the native listener and data paths; existing installation left unchanged"
-  return 1
- fi
-
  wait_for_health() {
   local attempt response
   for ((attempt = 0; attempt < 30; attempt++)); do
@@ -193,6 +145,27 @@ PY
   return 1
  fi
  export UV_PYTHON_INSTALL_DIR="$python_dir"
+ if ! uv python install 3.12; then
+  msg_error "Could not install Python 3.12 for native preflight; existing installation left unchanged"
+  return 1
+ fi
+
+ # Parse the root-managed environment without executing it or importing the legacy app.
+ if [[ ! -f "$staging_dir/native/update_preflight.py" || -L "$staging_dir/native/update_preflight.py" ]]; then
+  msg_error "The update archive does not contain the native preflight helper"
+  return 1
+ fi
+ if ! managed_python="$(find "$python_dir" -type f -name 'python3.12' -perm -0100 -print -quit)" ||
+  [[ -z "$managed_python" || ! -x "$managed_python" ]]; then
+  msg_error "Could not locate the managed Python for native preflight; existing installation left unchanged"
+  return 1
+ fi
+ if ! health_url="$(
+  "$managed_python" -I -S "$staging_dir/native/update_preflight.py" "$config_file" "$app_dir" "$staging_dir" "$previous_dir" "$python_dir" "$lock_dir"
+ )" || [[ -z "$health_url" ]]; then
+  msg_error "Cannot verify the native listener and data paths; existing installation left unchanged"
+  return 1
+ fi
 
  msg_info "Installing Hammerhead Karoo MCP update"
  # Write into the private mktemp file; BusyBox cp may recreate it with the source mode.

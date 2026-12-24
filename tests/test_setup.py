@@ -202,3 +202,105 @@ def test_noninteractive_setup_fails_when_credentials_are_missing(tmp_path: Path)
 def test_project_exposes_setup_console_command() -> None:
     project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
     assert project["project"]["scripts"]["hammerhead-karoo-mcp-setup"] == "hammerhead_karoo_mcp.setup:main"
+
+
+def test_reconfigure_with_different_credentials_clears_old_account_state(tmp_path: Path) -> None:
+    env_path = tmp_path / "service.env"
+    data_dir = tmp_path / "state"
+    common = {
+        "argv": ["--non-interactive", "--ip", "192.0.2.25", "--env-file", str(env_path), "--data-dir", str(data_dir)],
+        "detector": lambda: pytest.fail("explicit IP must skip detection"),
+        "input_func": lambda _: pytest.fail("must not prompt"),
+        "getpass_func": lambda _: pytest.fail("must not prompt"),
+        "stdout": StringIO(),
+    }
+    run_setup(**common, environ={"HAMMERHEAD_CLIENT_ID": "old-client", "HAMMERHEAD_CLIENT_SECRET": "old-secret"})
+    old_key = next(line for line in env_path.read_text().splitlines() if line.startswith("export HAMMERHEAD_MCP_API_KEY="))
+    data_dir.mkdir(exist_ok=True)
+    (data_dir / "tokens.json").write_text('{"access_token":"old-account-token"}')
+    (data_dir / "create-receipts.json").write_text('{"receipt":{"id":"old-account-workout"}}')
+
+    run_setup(**common, environ={"HAMMERHEAD_CLIENT_ID": "new-client", "HAMMERHEAD_CLIENT_SECRET": "new-secret"})
+
+    assert not (data_dir / "tokens.json").exists()
+    assert not (data_dir / "create-receipts.json").exists()
+    assert next(line for line in env_path.read_text().splitlines() if line.startswith("export HAMMERHEAD_MCP_API_KEY=")) == old_key
+
+
+def test_reconfigure_with_same_credentials_preserves_account_state(tmp_path: Path) -> None:
+    env_path = tmp_path / "service.env"
+    data_dir = tmp_path / "state"
+    environ = {"HAMMERHEAD_CLIENT_ID": "same-client", "HAMMERHEAD_CLIENT_SECRET": "same-secret"}
+    argv = ["--non-interactive", "--ip", "192.0.2.25", "--env-file", str(env_path), "--data-dir", str(data_dir)]
+    run_setup(argv, environ=environ, detector=lambda: "192.0.2.25", stdout=StringIO())
+    tokens = data_dir / "tokens.json"
+    receipts = data_dir / "create-receipts.json"
+    tokens.write_text('{"access_token":"current-account-token"}')
+    receipts.write_text('{"receipt":{"id":"current-account-workout"}}')
+
+    run_setup(argv, environ=environ, detector=lambda: "192.0.2.25", stdout=StringIO())
+
+    assert tokens.read_text() == '{"access_token":"current-account-token"}'
+    assert receipts.read_text() == '{"receipt":{"id":"current-account-workout"}}'
+
+
+def _reconfigure_script(tmp_path: Path) -> str:
+    install = (Path(__file__).parents[1] / "install/hammerhead-karoo-mcp-install.sh").read_text()
+    start = install.index("cat <<'EOF' >/usr/local/sbin/hammerhead-karoo-mcp-reconfigure")
+    body = install.index("#!/bin/sh", start)
+    end = install.index("\nEOF", body)
+    script = install[body:end].replace("/opt/hammerhead-karoo-mcp/.venv/bin/hammerhead-karoo-mcp-setup", str(tmp_path / "setup"))
+    script = script.replace("/etc/hammerhead-karoo-mcp.env", str(tmp_path / "service.env"))
+    script = script.replace("/var/lib/hammerhead-karoo-mcp", str(tmp_path / "state"))
+    path = tmp_path / "reconfigure"
+    path.write_text(script + "\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_reconfigure_stops_old_service_before_setup_and_restarts_after_failure(tmp_path: Path) -> None:
+    script = _reconfigure_script(tmp_path)
+    log = tmp_path / "calls"
+    (tmp_path / "setup").write_text(f"#!/bin/sh\nprintf 'setup\\n' >>'{log}'\nexit 1\n")
+    (tmp_path / "setup").chmod(0o755)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "rc-service").write_text(f"#!/bin/sh\nprintf 'service-%s\\n' \"$2\" >>'{log}'\n")
+    (bin_dir / "rc-service").chmod(0o755)
+    (bin_dir / "chown").write_text("#!/bin/sh\nexit 0\n")
+    (bin_dir / "chmod").write_text("#!/bin/sh\nexit 0\n")
+    (bin_dir / "chown").chmod(0o755)
+    (bin_dir / "chmod").chmod(0o755)
+    (bin_dir / "id").write_text("#!/bin/sh\nprintf '0\\n'\n")
+    (bin_dir / "id").chmod(0o755)
+
+    result = subprocess.run([script], env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}, capture_output=True, text=True)
+
+    assert result.returncode != 0
+    assert log.read_text().splitlines() == ["service-stop", "setup", "service-start"]
+
+
+def test_failed_state_cleanup_does_not_activate_new_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env_path = tmp_path / "service.env"
+    data_dir = tmp_path / "state"
+    argv = ["--non-interactive", "--ip", "192.0.2.25", "--env-file", str(env_path), "--data-dir", str(data_dir)]
+    run_setup(argv, environ={"HAMMERHEAD_CLIENT_ID": "old-client", "HAMMERHEAD_CLIENT_SECRET": "old-secret"}, detector=lambda: "192.0.2.25", stdout=StringIO())
+    previous_environment = env_path.read_text()
+    previous_tokens = b'{"access_token":"old-account-token"}'
+    previous_receipts = b'{"receipt":{"id":"old-account-workout"}}'
+    (data_dir / "tokens.json").write_bytes(previous_tokens)
+    (data_dir / "create-receipts.json").write_bytes(previous_receipts)
+    original_unlink = Path.unlink
+
+    def fail_receipt_cleanup(path: Path, *args: object, **kwargs: object) -> None:
+        if path.name == "create-receipts.json":
+            raise OSError("simulated receipt cleanup failure")
+        original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_receipt_cleanup)
+    with pytest.raises(OSError, match="simulated receipt cleanup failure"):
+        run_setup(argv, environ={"HAMMERHEAD_CLIENT_ID": "new-client", "HAMMERHEAD_CLIENT_SECRET": "new-secret"}, detector=lambda: "192.0.2.25", stdout=StringIO())
+
+    assert env_path.read_text() == previous_environment
+    assert (data_dir / "tokens.json").read_bytes() == previous_tokens
+    assert (data_dir / "create-receipts.json").read_bytes() == previous_receipts

@@ -166,7 +166,7 @@ def test_install_is_native_openrc_and_runs_as_non_root(tmp_path: Path) -> None:
     assert 'command="/opt/hammerhead-karoo-mcp/.venv/bin/hammerhead-karoo-mcp"' in install
     assert 'export UV_PYTHON_INSTALL_DIR="/opt/hammerhead-karoo-mcp-python"' in install
     assert 'chown -R root:root /opt/hammerhead-karoo-mcp "$UV_PYTHON_INSTALL_DIR"' in install
-    assert 'chmod -R a=rX,u+w /opt/hammerhead-karoo-mcp "$UV_PYTHON_INSTALL_DIR"' in install
+    assert 'find /opt/hammerhead-karoo-mcp "$UV_PYTHON_INSTALL_DIR" -type f ! -perm /111 -exec chmod 0644 {} +' in install
     assert "start_pre()" in install
     assert "rc-update add hammerhead-karoo-mcp default" in install
     assert "rc-service hammerhead-karoo-mcp start" in install

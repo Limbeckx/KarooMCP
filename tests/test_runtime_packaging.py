@@ -149,10 +149,38 @@ def test_native_permission_hardening_preserves_executable_scripts() -> None:
     install = (ROOT / "install/hammerhead-karoo-mcp-install.sh").read_text()
     update = (ROOT / "ct/hammerhead-karoo-mcp.sh").read_text()
     for script in (install, update):
-        assert "chmod -R a=rX,u+w" in script
-        assert "chmod -R a=rX " not in script
-    assert 'chmod -R a=rX,u+w /opt/hammerhead-karoo-mcp "$UV_PYTHON_INSTALL_DIR"' in install
-    assert 'chmod -R a=rX,u+w "$app_dir" "$UV_PYTHON_INSTALL_DIR"' in update
+        assert "chmod -R a=rX" not in script
+        assert '-type f ! -perm /111 -exec chmod 0644 {} +' in script
+        assert '-type d -exec chmod 0755 {} +' in script
+    assert 'find /opt/hammerhead-karoo-mcp "$UV_PYTHON_INSTALL_DIR" -type f ! -perm /111 -exec chmod 0644 {} +' in install
+    assert 'find "$app_dir" "$UV_PYTHON_INSTALL_DIR" -type f ! -perm /111 -exec chmod 0644 {} +' in update
+
+
+def test_permission_algorithm_preserves_executables(tmp_path: Path) -> None:
+    app = tmp_path / "app/.venv/bin"
+    python = tmp_path / "python/bin"
+    app.mkdir(parents=True)
+    python.mkdir(parents=True)
+    console = app / "hammerhead-karoo-mcp-setup"
+    console.write_text("#!/bin/sh\necho ok\n")
+    console.chmod(0o755)
+    document = tmp_path / "app/README.md"
+    document.write_text("data\n")
+    document.chmod(0o644)
+    interpreter = python / "python3.12"
+    interpreter.write_text("#!/bin/sh\n")
+    interpreter.chmod(0o755)
+
+    for root in (tmp_path / "app", tmp_path / "python"):
+        subprocess.run(["find", str(root), "-type", "d", "-exec", "chmod", "0755", "{}", "+"], check=True)
+        subprocess.run(["find", str(root), "-type", "f", "!", "-perm", "/111", "-exec", "chmod", "0644", "{}", "+"], check=True)
+
+    assert console.stat().st_mode & 0o777 == 0o755
+    assert document.stat().st_mode & 0o777 == 0o644
+    assert interpreter.stat().st_mode & 0o777 == 0o755
+    result = subprocess.run([str(console)], capture_output=True, text=True)
+    assert result.returncode == 0
+    assert result.stdout == "ok\n"
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker is not installed")

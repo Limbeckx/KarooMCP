@@ -230,6 +230,8 @@ def test_install_detects_ip_before_setup_and_refreshes_openrc_url(tmp_path: Path
 
 def test_installer_creates_root_only_reconfiguration_command(tmp_path: Path) -> None:
     install = (emit(tmp_path) / "install/hammerhead-karoo-mcp-install.sh").read_text()
+    assert "install -d -m 0755 /usr/local/sbin" in install
+    assert install.index("install -d -m 0755 /usr/local/sbin") < install.index(">/usr/local/sbin/hammerhead-karoo-mcp-reconfigure")
     assert "/usr/local/sbin/hammerhead-karoo-mcp-reconfigure" in install
     assert '"$(id -u)" -ne 0' in install
     assert "hammerhead-karoo-mcp-setup" in install

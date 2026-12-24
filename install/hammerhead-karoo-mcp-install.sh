@@ -59,6 +59,7 @@ setup_alpine() {
  chmod 0600 /etc/hammerhead-karoo-mcp.env
  msg_ok "Configured Hammerhead Karoo MCP"
 
+ install -d -m 0755 /usr/local/sbin
  cat <<'EOF' >/usr/local/sbin/hammerhead-karoo-mcp-reconfigure
 #!/bin/sh
 set -eu

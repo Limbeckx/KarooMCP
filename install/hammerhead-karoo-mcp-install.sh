@@ -68,13 +68,19 @@ if [ "$(id -u)" -ne 0 ]; then
  exit 1
 fi
 export UV_PYTHON_INSTALL_DIR="/opt/hammerhead-karoo-mcp-python"
+rc-service hammerhead-karoo-mcp stop
+restart_service() {
+ rc-service hammerhead-karoo-mcp start
+}
+trap restart_service EXIT
 /opt/hammerhead-karoo-mcp/.venv/bin/hammerhead-karoo-mcp-setup \
  --env-file /etc/hammerhead-karoo-mcp.env \
  --data-dir /var/lib/hammerhead-karoo-mcp \
  --port 3001 "$@"
 chown root:root /etc/hammerhead-karoo-mcp.env
 chmod 0600 /etc/hammerhead-karoo-mcp.env
-rc-service hammerhead-karoo-mcp restart
+trap - EXIT
+rc-service hammerhead-karoo-mcp start
 EOF
  chmod 0755 /usr/local/sbin/hammerhead-karoo-mcp-reconfigure
 

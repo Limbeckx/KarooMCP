@@ -73,6 +73,23 @@ def _shell_quote(value: str) -> str:
     return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
+def _read_shell_value(path: Path, name: str) -> str | None:
+    if not path.exists():
+        return None
+    for line in path.read_text().splitlines():
+        match = re.fullmatch(rf"(?:export\s+)?{re.escape(name)}=(.+)", line)
+        if not match:
+            continue
+        try:
+            values = shlex.split(match.group(1), comments=False, posix=True)
+        except ValueError as exc:
+            raise SetupError(f"Existing {name} in {path} is not valid shell syntax") from exc
+        if len(values) != 1:
+            raise SetupError(f"Existing {name} in {path} is invalid")
+        return values[0]
+    return None
+
+
 def _existing_api_key(path: Path) -> str | None:
     if not path.exists():
         return None
@@ -88,6 +105,14 @@ def _existing_api_key(path: Path) -> str | None:
             raise SetupError(f"Existing MCP API key in {path} is invalid")
         return values[0]
     return None
+
+
+def _account_credentials_changed(path: Path, client_id: str, client_secret: str) -> bool:
+    if not path.exists():
+        return False
+    previous_id = _read_shell_value(path, "HAMMERHEAD_CLIENT_ID")
+    previous_secret = _read_shell_value(path, "HAMMERHEAD_CLIENT_SECRET")
+    return previous_id != client_id or previous_secret != client_secret
 
 
 def write_environment(
@@ -201,15 +226,50 @@ def run_setup(
     base_url = f"http://{ip}:{args.port}"
     args.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(args.data_dir, 0o700)
-    write_environment(
-        args.env_file,
-        client_id=client_id,
-        client_secret=client_secret,
-        public_base_url=base_url,
-        host=args.host,
-        port=args.port,
-        data_dir=args.data_dir,
-    )
+    account_changed = _account_credentials_changed(args.env_file, client_id, client_secret)
+    previous_environment = args.env_file.read_bytes() if args.env_file.exists() else None
+    previous_state: dict[str, bytes] = {}
+    if account_changed:
+        try:
+            for name in ("tokens.json", "create-receipts.json"):
+                state_path = args.data_dir / name
+                try:
+                    previous_state[name] = state_path.read_bytes()
+                except FileNotFoundError:
+                    pass
+                state_path.unlink(missing_ok=True)
+            write_environment(
+                args.env_file,
+                client_id=client_id,
+                client_secret=client_secret,
+                public_base_url=base_url,
+                host=args.host,
+                port=args.port,
+                data_dir=args.data_dir,
+            )
+        except Exception:
+            if previous_environment is not None:
+                temporary = args.env_file.with_name(f".{args.env_file.name}.rollback")
+                temporary.write_bytes(previous_environment)
+                os.chmod(temporary, 0o600)
+                os.replace(temporary, args.env_file)
+            for name, content in previous_state.items():
+                state_path = args.data_dir / name
+                temporary = state_path.with_name(f".{name}.rollback")
+                temporary.write_bytes(content)
+                os.chmod(temporary, 0o600)
+                os.replace(temporary, state_path)
+            raise
+    else:
+        write_environment(
+            args.env_file,
+            client_id=client_id,
+            client_secret=client_secret,
+            public_base_url=base_url,
+            host=args.host,
+            port=args.port,
+            data_dir=args.data_dir,
+        )
     print(f"Hammerhead callback: {base_url}/oauth/callback", file=stdout)
     print(f"MCP endpoint: {base_url}/mcp", file=stdout)
     print(f"Health endpoint: {base_url}/health", file=stdout)
@@ -219,6 +279,8 @@ def run_setup(
         file=stdout,
     )
     print(f"Configuration written privately to {args.env_file}; the MCP API key was not displayed.", file=stdout)
+    if account_changed:
+        print("Hammerhead credentials changed; previous OAuth tokens and create receipts were cleared.", file=stdout)
     return 0
 
 

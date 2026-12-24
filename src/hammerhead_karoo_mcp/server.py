@@ -1,6 +1,7 @@
 """Streamable HTTP MCP server and web routes."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -43,6 +44,7 @@ class Service:
         self.api = api
         self.oauth = oauth
         self.receipts_path = receipts_path
+        self._create_lock = asyncio.Lock()
 
     def auth_status(self) -> dict:
         token = self.oauth.token_store.load() if self.oauth else None
@@ -72,13 +74,14 @@ class Service:
             raise ValueError("Mutation refused: set confirm=true")
         content = render_zwo(workout)
         key = hashlib.sha256(planned_date.isoformat().encode() + b"\0" + content).hexdigest()
-        receipts = self._receipts()
-        if key in receipts:
-            return {**receipts[key], "idempotent_replay": True}
-        result = await self.api.create_workout(content, planned_date)
-        receipts[key] = result
-        self._save_receipts(receipts)
-        return result
+        async with self._create_lock:
+            receipts = self._receipts()
+            if key in receipts:
+                return {**receipts[key], "idempotent_replay": True}
+            result = await self.api.create_workout(content, planned_date)
+            receipts[key] = result
+            self._save_receipts(receipts)
+            return result
 
     async def update(self, workout_id: str, workout: Workout, planned_date: date, confirm: bool) -> dict:
         if not confirm:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import stat
 import subprocess
 import tomllib
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from hammerhead_karoo_mcp import setup as karoo_setup
 from hammerhead_karoo_mcp.setup import SetupError, detect_primary_ipv4, run_setup, write_environment
 
 
@@ -115,6 +117,44 @@ def test_environment_write_is_atomic_private_and_preserves_api_key(tmp_path: Pat
     assert not list(tmp_path.glob(f".{path.name}.*"))
 
 
+@pytest.mark.parametrize(("assignment", "expected"), [
+    pytest.param("key#chars-are-literal-1234", "key#chars-are-literal-1234", id="literal-hash"),
+    pytest.param('"key#chars-are-literal-1234" # keep this key', "key#chars-are-literal-1234", id="quoted"),
+    pytest.param(r"fixture\folder\key#literal  # keep this key", r"fixture\folder\key#literal", id="backslashes"),
+])
+def test_environment_preserves_plain_dotenv_api_key(tmp_path: Path, assignment: str, expected: str) -> None:
+    path = tmp_path / "service.env"
+    path.write_text(f"HAMMERHEAD_MCP_API_KEY={assignment}\n")
+    value = write_environment(
+        path,
+        client_id="client", client_secret="client-secret",
+        public_base_url="http://192.0.2.25:3001", host="0.0.0.0", port=3001,
+        data_dir=tmp_path / "data",
+        key_factory=lambda: pytest.fail("must preserve the existing dotenv key"),
+    )
+    assert value == expected
+    assert f"export HAMMERHEAD_MCP_API_KEY='{expected}'" in path.read_text()
+
+
+@pytest.mark.parametrize("key_lines", [
+    "export HAMMERHEAD_MCP_API_KEY='too-short'\n",
+    "HAMMERHEAD_MCP_API_KEY=valid-fixture-key-1\nexport HAMMERHEAD_MCP_API_KEY=valid-fixture-key-2\n",
+    "HAMMERHEAD_MCP_API_KEY='unterminated\n",
+    "HAMMERHEAD_MCP_API_KEY='valid-fixture-key-1' trailing text\n",
+    "HAMMERHEAD_MCP_API_KEY= # no key in this assignment\n",
+], ids=["too-short", "duplicate", "malformed", "quoted-trailing-text", "comment-only"])
+def test_setup_refuses_invalid_existing_api_key(tmp_path: Path, key_lines: str) -> None:
+    path = tmp_path / "service.env"
+    path.write_text(key_lines)
+    with pytest.raises(SetupError, match="HAMMERHEAD_MCP_API_KEY"):
+        run_setup(
+            ["--non-interactive", "--ip", "192.0.2.25", "--env-file", str(path), "--data-dir", str(tmp_path / "data")],
+            environ={"HAMMERHEAD_CLIENT_ID": "client", "HAMMERHEAD_CLIENT_SECRET": "client-secret"},
+            stdout=StringIO(),
+        )
+    assert path.read_text() == key_lines
+
+
 def test_interactive_setup_detects_ip_before_visible_id_and_hidden_secret_prompts(tmp_path: Path) -> None:
     events: list[str] = []
     stdout = StringIO()
@@ -189,6 +229,74 @@ def test_noninteractive_setup_uses_environment_without_prompting(tmp_path: Path)
     assert "env-secret" not in stdout.getvalue()
 
 
+def test_reconfigure_preserves_legacy_explicit_url_bind_and_data_dir(tmp_path: Path) -> None:
+    path = tmp_path / "service.env"
+    data_dir = tmp_path / "custom-state"
+    path.write_text(
+        f"HAMMERHEAD_PUBLIC_BASE_URL=https://karoo.example.net/bridge\n"
+        f"HAMMERHEAD_HOST=127.0.0.1\nHAMMERHEAD_PORT=4321\nHAMMERHEAD_DATA_DIR={data_dir}\n"
+    )
+    stdout = StringIO()
+    run_setup(
+        ["--non-interactive", "--env-file", str(path)],
+        environ={"HAMMERHEAD_CLIENT_ID": "client", "HAMMERHEAD_CLIENT_SECRET": "client-secret"},
+        detector=lambda: pytest.fail("a configured explicit public URL needs no IPv4 probe"),
+        stdout=stdout,
+    )
+    text = path.read_text()
+    assert "HAMMERHEAD_PUBLIC_BASE_URL='https://karoo.example.net/bridge'" in text
+    assert "HAMMERHEAD_PUBLIC_BASE_URL_AUTO='0'" in text
+    assert "HAMMERHEAD_HOST='127.0.0.1'" in text
+    assert "HAMMERHEAD_PORT='4321'" in text
+    assert f"HAMMERHEAD_DATA_DIR='{data_dir}'" in text
+    assert "https://karoo.example.net/bridge/oauth/callback" in stdout.getvalue()
+    assert data_dir.is_dir()
+
+
+def test_setup_does_not_replace_relative_dotenv_data_dir_with_host_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / ".env"
+    path.write_text("HAMMERHEAD_DATA_DIR=./data\n")
+    run_setup(
+        ["--non-interactive", "--ip", "192.0.2.25", "--env-file", str(path)],
+        environ={"HAMMERHEAD_CLIENT_ID": "client", "HAMMERHEAD_CLIENT_SECRET": "client-secret"},
+        stdout=StringIO(),
+    )
+    assert "HAMMERHEAD_DATA_DIR='data'" in path.read_text()
+    assert (tmp_path / "data").is_dir()
+
+
+def test_legacy_automatic_url_follows_new_ip_without_resetting_port(tmp_path: Path) -> None:
+    path = tmp_path / "service.env"
+    path.write_text("HAMMERHEAD_PUBLIC_BASE_URL=http://192.0.2.25:4321\nHAMMERHEAD_PORT=4321\n")
+    run_setup(
+        ["--non-interactive", "--env-file", str(path), "--data-dir", str(tmp_path / "state")],
+        environ={"HAMMERHEAD_CLIENT_ID": "client", "HAMMERHEAD_CLIENT_SECRET": "client-secret"},
+        detector=lambda: "192.0.2.26",
+        stdout=StringIO(),
+    )
+    assert "HAMMERHEAD_PUBLIC_BASE_URL='http://192.0.2.26:4321'" in path.read_text()
+    assert "HAMMERHEAD_PUBLIC_BASE_URL_AUTO='1'" in path.read_text()
+
+
+def test_public_url_mode_can_switch_between_fixed_ipv4_and_automatic(tmp_path: Path) -> None:
+    path = tmp_path / "service.env"
+    common = ["--non-interactive", "--env-file", str(path), "--data-dir", str(tmp_path / "state")]
+    environ = {"HAMMERHEAD_CLIENT_ID": "client", "HAMMERHEAD_CLIENT_SECRET": "client-secret"}
+    run_setup(
+        [*common, "--public-base-url", "http://192.0.2.25:3001/"], environ=environ,
+        detector=lambda: pytest.fail("an explicit IPv4 URL must not be redetected"), stdout=StringIO(),
+    )
+    run_setup(common, environ=environ, detector=lambda: pytest.fail("the fixed mode must persist"), stdout=StringIO())
+    fixed = path.read_text()
+    assert "HAMMERHEAD_PUBLIC_BASE_URL='http://192.0.2.25:3001'" in fixed
+    assert "HAMMERHEAD_PUBLIC_BASE_URL_AUTO='0'" in fixed
+    run_setup([*common, "--auto-public-base-url"], environ=environ, detector=lambda: "192.0.2.26", stdout=StringIO())
+    dynamic = path.read_text()
+    assert "HAMMERHEAD_PUBLIC_BASE_URL='http://192.0.2.26:3001'" in dynamic
+    assert "HAMMERHEAD_PUBLIC_BASE_URL_AUTO='1'" in dynamic
+
+
 def test_noninteractive_setup_fails_when_credentials_are_missing(tmp_path: Path) -> None:
     with pytest.raises(SetupError, match="non-interactive"):
         run_setup(
@@ -224,15 +332,24 @@ def test_reconfigure_with_different_credentials_clears_old_account_state(tmp_pat
 
     assert not (data_dir / "tokens.json").exists()
     assert not (data_dir / "create-receipts.json").exists()
+    assert not list(data_dir.glob(".account-backup-*"))
     assert next(line for line in env_path.read_text().splitlines() if line.startswith("export HAMMERHEAD_MCP_API_KEY=")) == old_key
 
 
-def test_reconfigure_with_same_credentials_preserves_account_state(tmp_path: Path) -> None:
-    env_path = tmp_path / "service.env"
+@pytest.mark.parametrize("plain_dotenv", [False, True], ids=["generated-export", "plain-dotenv"])
+def test_reconfigure_with_same_credentials_preserves_account_state(tmp_path: Path, plain_dotenv: bool) -> None:
+    env_path = tmp_path / ".env"
     data_dir = tmp_path / "state"
-    environ = {"HAMMERHEAD_CLIENT_ID": "same-client", "HAMMERHEAD_CLIENT_SECRET": "same-secret"}
+    environ = {"HAMMERHEAD_CLIENT_ID": r"same\client", "HAMMERHEAD_CLIENT_SECRET": r"same\secret"}
     argv = ["--non-interactive", "--ip", "192.0.2.25", "--env-file", str(env_path), "--data-dir", str(data_dir)]
-    run_setup(argv, environ=environ, detector=lambda: "192.0.2.25", stdout=StringIO())
+    if plain_dotenv:
+        env_path.write_text(
+            "".join(f"{name}={value}\n" for name, value in environ.items())
+            + f"HAMMERHEAD_DATA_DIR={data_dir}\n"
+        )
+        data_dir.mkdir()
+    else:
+        run_setup(argv, environ=environ, detector=lambda: "192.0.2.25", stdout=StringIO())
     tokens = data_dir / "tokens.json"
     receipts = data_dir / "create-receipts.json"
     tokens.write_text('{"access_token":"current-account-token"}')
@@ -244,40 +361,141 @@ def test_reconfigure_with_same_credentials_preserves_account_state(tmp_path: Pat
     assert receipts.read_text() == '{"receipt":{"id":"current-account-workout"}}'
 
 
-def _reconfigure_script(tmp_path: Path) -> str:
-    install = (Path(__file__).parents[1] / "install/hammerhead-karoo-mcp-install.sh").read_text()
-    start = install.index("cat <<'EOF' >/usr/local/sbin/hammerhead-karoo-mcp-reconfigure")
-    body = install.index("#!/bin/sh", start)
-    end = install.index("\nEOF", body)
-    script = install[body:end].replace("/opt/hammerhead-karoo-mcp/.venv/bin/hammerhead-karoo-mcp-setup", str(tmp_path / "setup"))
-    script = script.replace("/etc/hammerhead-karoo-mcp.env", str(tmp_path / "service.env"))
-    script = script.replace("/var/lib/hammerhead-karoo-mcp", str(tmp_path / "state"))
-    path = tmp_path / "reconfigure"
-    path.write_text(script + "\n")
-    path.chmod(0o755)
-    return str(path)
+@pytest.mark.parametrize("prefix", ["", "export "], ids=["bare", "export"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["native-default", "explicit-shell"])
+def test_reconfigure_preserves_shell_sourced_key_and_same_account_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str, explicit: bool,
+) -> None:
+    path = tmp_path / "service.env"
+    data_dir = tmp_path / "private state's data"
+    data_dir.mkdir()
+    path.write_text(
+        fr"{prefix}HAMMERHEAD_CLIENT_ID=fixture\ client" "\n"
+        fr"{prefix}HAMMERHEAD_CLIENT_SECRET=fixture\'s\ secret" "\n"
+        fr"{prefix}HAMMERHEAD_MCP_API_KEY=legacy\ fixture\\key#literal # keep this key" "\n"
+        f"{prefix}HAMMERHEAD_DATA_DIR={shlex.quote(str(data_dir))}\n"
+    )
+
+    def sourced_values() -> list[str]:
+        # Source only this static fixture and the shell-quoted output it produces.
+        result = subprocess.run(
+            ["sh", "-c", 'set -eu; set -a; . "$1"; set +a; '
+             'printf "%s\\0%s\\0%s" "$HAMMERHEAD_CLIENT_ID" "$HAMMERHEAD_CLIENT_SECRET" "$HAMMERHEAD_MCP_API_KEY"',
+             "sh", str(path)],
+            env={}, capture_output=True, check=True,
+        )
+        return result.stdout.decode().split("\0")
+
+    previous = sourced_values()
+    assert previous == ["fixture client", "fixture's secret", r"legacy fixture\key#literal"]
+    for name in ("tokens.json", "create-receipts.json"):
+        (data_dir / name).write_bytes(b"{}")
+    argv = ["--non-interactive", "--ip", "192.0.2.25", "--env-file", str(path), "--data-dir", str(data_dir)]
+    if explicit:
+        argv += ["--env-format", "shell"]
+    else:
+        monkeypatch.setattr(karoo_setup, "_NATIVE_ENV_FILE", path)
+    assert run_setup(
+        argv, environ={"HAMMERHEAD_CLIENT_ID": previous[0], "HAMMERHEAD_CLIENT_SECRET": previous[1]}, stdout=StringIO(),
+    ) == 0
+
+    assert sourced_values() == previous
+    assert {file.name: file.read_bytes() for file in data_dir.iterdir()} == {
+        "tokens.json": b"{}", "create-receipts.json": b"{}",
+    }
 
 
-def test_reconfigure_stops_old_service_before_setup_and_restarts_after_failure(tmp_path: Path) -> None:
-    script = _reconfigure_script(tmp_path)
-    log = tmp_path / "calls"
-    (tmp_path / "setup").write_text(f"#!/bin/sh\nprintf 'setup\\n' >>'{log}'\nexit 1\n")
-    (tmp_path / "setup").chmod(0o755)
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "rc-service").write_text(f"#!/bin/sh\nprintf 'service-%s\\n' \"$2\" >>'{log}'\n")
-    (bin_dir / "rc-service").chmod(0o755)
-    (bin_dir / "chown").write_text("#!/bin/sh\nexit 0\n")
-    (bin_dir / "chmod").write_text("#!/bin/sh\nexit 0\n")
-    (bin_dir / "chown").chmod(0o755)
-    (bin_dir / "chmod").chmod(0o755)
-    (bin_dir / "id").write_text("#!/bin/sh\nprintf '0\\n'\n")
-    (bin_dir / "id").chmod(0o755)
+def test_native_path_allows_explicit_dotenv_format(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "service.env"
+    monkeypatch.setattr(karoo_setup, "_NATIVE_ENV_FILE", path)
+    key = r"fixture\folder\key#literal"
+    path.write_text(f"export HAMMERHEAD_MCP_API_KEY={key}\n")
 
-    result = subprocess.run([script], env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}, capture_output=True, text=True)
+    run_setup(
+        ["--non-interactive", "--ip", "192.0.2.25", "--env-file", str(path),
+         "--env-format", "dotenv", "--data-dir", str(tmp_path / "state")],
+        environ={"HAMMERHEAD_CLIENT_ID": "fixture-client", "HAMMERHEAD_CLIENT_SECRET": "fixture-secret"}, stdout=StringIO(),
+    )
 
-    assert result.returncode != 0
-    assert log.read_text().splitlines() == ["service-stop", "setup", "service-start"]
+    assert f"export HAMMERHEAD_MCP_API_KEY='{key}'" in path.read_text()
+
+
+@pytest.mark.parametrize("invalid_line", [
+    'HAMMERHEAD_MCP_API_KEY="${FIXTURE_MCP_KEY_NOT_FROM_THE_FILE}"\n',
+    "HAMMERHEAD_MCP_API_KEY=fixture-legacy-key\\\n-continued\n",
+    "unset HAMMERHEAD_CLIENT_SECRET\n",
+], ids=["expansion", "continuation", "command"])
+def test_shell_parse_error_leaves_configuration_and_account_state_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_line: str,
+) -> None:
+    path = tmp_path / "service.env"
+    monkeypatch.setattr(karoo_setup, "_NATIVE_ENV_FILE", path)
+    data_dir = tmp_path / "state"
+    data_dir.mkdir()
+    config = (
+        "HAMMERHEAD_CLIENT_ID=old-fixture-client\n"
+        "HAMMERHEAD_CLIENT_SECRET=old-fixture-secret\n"
+        f"HAMMERHEAD_DATA_DIR={shlex.quote(str(data_dir))}\n{invalid_line}"
+    )
+    files = {path: config.encode(), data_dir / "tokens.json": b"{}", data_dir / "create-receipts.json": b"{}"}
+    for file, content in files.items():
+        file.write_bytes(content)
+
+    with pytest.raises(SetupError, match="shell"):
+        run_setup(
+            ["--non-interactive", "--ip", "192.0.2.25", "--env-file", str(path), "--data-dir", str(data_dir)],
+            environ={"HAMMERHEAD_CLIENT_ID": "new-fixture-client", "HAMMERHEAD_CLIENT_SECRET": "new-fixture-secret"},
+            stdout=StringIO(),
+        )
+
+    assert {file: file.read_bytes() for file in files} == files
+
+
+@pytest.mark.parametrize(
+    "existing_config", [None, "legacy", "other-data-dir", "relative-data-dir"],
+    ids=["missing-env", "legacy-env", "different-data-dir", "relative-data-dir"],
+)
+def test_setup_refuses_unattributed_state_without_changing_files(
+    tmp_path: Path, existing_config: str | None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env_path = tmp_path / "service.env"
+    data_dir = tmp_path / "state"
+    data_dir.mkdir(mode=0o700)
+    files = {
+        data_dir / "tokens.json": b'{"access_token":"previous-session"}',
+        data_dir / "create-receipts.json": b'{"receipt":{"id":"previous-workout"}}',
+    }
+    for path, content in files.items():
+        path.write_bytes(content)
+    if existing_config == "legacy":
+        env_path.write_text("HAMMERHEAD_CLIENT_ID=previous-client\n")
+    elif existing_config == "relative-data-dir":
+        monkeypatch.chdir(tmp_path)
+        env_path.write_text(
+            "HAMMERHEAD_CLIENT_ID=previous-client\nHAMMERHEAD_CLIENT_SECRET=previous-secret\n"
+            "HAMMERHEAD_DATA_DIR=./state\n"
+        )
+    elif existing_config == "other-data-dir":
+        write_environment(
+            env_path,
+            client_id="new-client",
+            client_secret="new-secret",
+            public_base_url="http://192.0.2.25:3001",
+            host="0.0.0.0",
+            port=3001,
+            data_dir=tmp_path / "other-state",
+        )
+    previous_environment = env_path.read_bytes() if existing_config else None
+
+    with pytest.raises(SetupError, match="ownership of existing account state"):
+        run_setup(
+            ["--non-interactive", "--ip", "192.0.2.25", "--env-file", str(env_path), "--data-dir", str(data_dir)],
+            environ={"HAMMERHEAD_CLIENT_ID": "new-client", "HAMMERHEAD_CLIENT_SECRET": "new-secret"},
+            stdout=StringIO(),
+        )
+
+    assert (env_path.read_bytes() if env_path.exists() else None) == previous_environment
+    assert {path: path.read_bytes() for path in files} == files
 
 
 def test_failed_state_cleanup_does_not_activate_new_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -290,17 +508,109 @@ def test_failed_state_cleanup_does_not_activate_new_credentials(tmp_path: Path, 
     previous_receipts = b'{"receipt":{"id":"old-account-workout"}}'
     (data_dir / "tokens.json").write_bytes(previous_tokens)
     (data_dir / "create-receipts.json").write_bytes(previous_receipts)
-    original_unlink = Path.unlink
+    original_replace = os.replace
 
-    def fail_receipt_cleanup(path: Path, *args: object, **kwargs: object) -> None:
-        if path.name == "create-receipts.json":
+    def fail_receipt_cleanup(source, target) -> None:
+        if Path(source) == data_dir / "create-receipts.json":
             raise OSError("simulated receipt cleanup failure")
-        original_unlink(path, *args, **kwargs)
+        original_replace(source, target)
 
-    monkeypatch.setattr(Path, "unlink", fail_receipt_cleanup)
+    monkeypatch.setattr(os, "replace", fail_receipt_cleanup)
     with pytest.raises(OSError, match="simulated receipt cleanup failure"):
         run_setup(argv, environ={"HAMMERHEAD_CLIENT_ID": "new-client", "HAMMERHEAD_CLIENT_SECRET": "new-secret"}, detector=lambda: "192.0.2.25", stdout=StringIO())
 
     assert env_path.read_text() == previous_environment
     assert (data_dir / "tokens.json").read_bytes() == previous_tokens
     assert (data_dir / "create-receipts.json").read_bytes() == previous_receipts
+
+
+def test_failed_environment_switch_restores_original_account_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env_path = tmp_path / "service.env"
+    data_dir = tmp_path / "state"
+    argv = ["--non-interactive", "--ip", "192.0.2.25", "--env-file", str(env_path), "--data-dir", str(data_dir)]
+    run_setup(argv, environ={"HAMMERHEAD_CLIENT_ID": "old-client", "HAMMERHEAD_CLIENT_SECRET": "old-secret"}, stdout=StringIO())
+    env_bytes = env_path.read_bytes()
+    tokens = data_dir / "tokens.json"
+    receipts = data_dir / "create-receipts.json"
+    for path in (tokens, receipts):
+        path.write_text("{}")
+        path.chmod(0o600)
+    originals = {path: (path.stat(), path.read_bytes()) for path in (tokens, receipts)}
+
+    def fail_after_publish(*args, **kwargs):
+        write_environment(*args, **kwargs)
+        raise OSError("simulated failure after config publication")
+
+    monkeypatch.setattr(karoo_setup, "write_environment", fail_after_publish)
+    with tokens.open("rb"), receipts.open("rb"), pytest.raises(OSError, match="after config publication"):
+        run_setup(argv, environ={"HAMMERHEAD_CLIENT_ID": "new-client", "HAMMERHEAD_CLIENT_SECRET": "new-secret"}, stdout=StringIO())
+
+    assert env_path.read_bytes() == env_bytes
+    for path, (previous_stat, previous_bytes) in originals.items():
+        current = path.stat()
+        assert path.read_bytes() == previous_bytes
+        assert (current.st_ino, current.st_uid, current.st_gid, current.st_mode) == (
+            previous_stat.st_ino, previous_stat.st_uid, previous_stat.st_gid, previous_stat.st_mode,
+        )
+    assert set(data_dir.iterdir()) == {tokens, receipts}
+
+
+@pytest.mark.parametrize("restore_failure", ["environment", "receipts"])
+def test_incomplete_rollback_keeps_private_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore_failure: str,
+) -> None:
+    env_path = tmp_path / "service.env"
+    data_dir = tmp_path / "state"
+    argv = ["--non-interactive", "--ip", "192.0.2.25", "--env-file", str(env_path), "--data-dir", str(data_dir)]
+    run_setup(argv, environ={"HAMMERHEAD_CLIENT_ID": "old-client", "HAMMERHEAD_CLIENT_SECRET": "old-secret"}, stdout=StringIO())
+    previous_environment = env_path.read_bytes()
+    originals = {
+        "tokens.json": b'{"access_token":"old-account-token"}',
+        "create-receipts.json": b'{"receipt":{"id":"old-account-workout"}}',
+    }
+    for name, content in originals.items():
+        (data_dir / name).write_bytes(content)
+    original_replace = os.replace
+    snapshots_at_move = []
+    attempted_restores = []
+
+    def fail_restore(source, target) -> None:
+        source, target = Path(source), Path(target)
+        if source.parent == data_dir:
+            snapshots_at_move.append((target.parent / "previous.env").is_file())
+        restoring = None
+        if target == env_path and source.read_bytes() == previous_environment:
+            restoring = "environment"
+        elif target == data_dir / "create-receipts.json":
+            restoring = "receipts"
+        elif target == data_dir / "tokens.json":
+            restoring = "tokens"
+        if restoring:
+            attempted_restores.append(restoring)
+            if restoring == restore_failure:
+                raise OSError(f"simulated {restoring} restore failure")
+        original_replace(source, target)
+
+    def fail_after_publish(*args, **kwargs) -> None:
+        write_environment(*args, **kwargs)
+        raise OSError("simulated failure after config publication")
+
+    monkeypatch.setattr(os, "replace", fail_restore)
+    monkeypatch.setattr(karoo_setup, "write_environment", fail_after_publish)
+    with pytest.raises(SetupError, match="preserve the private backup") as error:
+        run_setup(argv, environ={"HAMMERHEAD_CLIENT_ID": "new-client", "HAMMERHEAD_CLIENT_SECRET": "new-secret"}, stdout=StringIO())
+
+    if restore_failure == "environment":
+        assert attempted_restores == ["environment"]
+        assert b"HAMMERHEAD_CLIENT_ID='new-client'" in env_path.read_bytes()
+    else:
+        assert attempted_restores == ["environment", "receipts"]
+        assert env_path.read_bytes() == previous_environment
+    assert snapshots_at_move == [True, True]
+    [backup] = data_dir.iterdir()
+    assert str(backup) in str(error.value)
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o700
+    snapshot = backup / "previous.env"
+    assert stat.S_IMODE(snapshot.stat().st_mode) == 0o600
+    assert snapshot.read_bytes() == previous_environment
+    assert {name: (backup / name).read_bytes() for name in originals} == originals

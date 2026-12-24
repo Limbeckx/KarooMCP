@@ -1,46 +1,50 @@
 """Structured workout schema and ZWO rendering."""
 from __future__ import annotations
 
+import re
 import xml.etree.ElementTree as ET
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, PositiveInt
+from pydantic import BaseModel, Field, field_validator
 
 Power = Annotated[float, Field(ge=0, le=3)]
+StrictPositiveInt = Annotated[int, Field(gt=0, strict=True)]
+# The complement of XML 1.0's Char production; ElementTree does not check it.
+_INVALID_XML_CHAR = re.compile(r"[^\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]")
 
 
 class Warmup(BaseModel):
     type: Literal["warmup"]
-    duration_seconds: PositiveInt
+    duration_seconds: StrictPositiveInt
     power_low: Power
     power_high: Power
 
 
 class Steady(BaseModel):
     type: Literal["steady"]
-    duration_seconds: PositiveInt
+    duration_seconds: StrictPositiveInt
     power: Power
 
 
 class Intervals(BaseModel):
     type: Literal["intervals"]
-    repeats: PositiveInt
-    on_seconds: PositiveInt
-    off_seconds: PositiveInt
+    repeats: StrictPositiveInt
+    on_seconds: StrictPositiveInt
+    off_seconds: StrictPositiveInt
     on_power: Power
     off_power: Power
 
 
 class Cooldown(BaseModel):
     type: Literal["cooldown"]
-    duration_seconds: PositiveInt
+    duration_seconds: StrictPositiveInt
     power_low: Power
     power_high: Power
 
 
 class FreeRide(BaseModel):
     type: Literal["free_ride"]
-    duration_seconds: PositiveInt
+    duration_seconds: StrictPositiveInt
 
 
 Step = Annotated[Warmup | Steady | Intervals | Cooldown | FreeRide, Field(discriminator="type")]
@@ -51,6 +55,13 @@ class Workout(BaseModel):
     description: str = ""
     author: str = "Hammerhead Karoo MCP"
     steps: list[Step] = Field(min_length=1)
+
+    @field_validator("name", "description", "author")
+    @classmethod
+    def _xml_text(cls, value: str) -> str:
+        if _INVALID_XML_CHAR.search(value):
+            raise ValueError("Workout text contains characters not allowed in XML 1.0")
+        return value
 
 
 def _number(value: float | int) -> str:

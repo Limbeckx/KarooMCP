@@ -73,8 +73,18 @@ A new Alpine LXC has a new IP address. You **must change the redirect URI regist
 http://<NEW_LXC_IP>:3001/oauth/callback
 ```
 
-The installer derives `<NEW_LXC_IP>` from `eth0` before asking for credentials and reports the exact redirect URI, MCP endpoint, and health endpoint. It configures the server's local `PUBLIC_BASE_URL` automatically, but Hammerhead's documented API has no operation for changing a developer application's registered redirect URLs. You must register the displayed exact callback once in Hammerhead's developer dashboard.
+The installer derives `<NEW_LXC_IP>` from `eth0` before asking for credentials and reports the exact redirect URI, MCP endpoint, and health endpoint. It configures `HAMMERHEAD_PUBLIC_BASE_URL` locally, but Hammerhead's documented API has no operation for changing a developer application's registered redirect URLs. You must register the displayed exact callback in Hammerhead's developer dashboard.
 
-OpenRC recalculates `PUBLIC_BASE_URL` from the current `eth0` IPv4 on every service start. If DHCP changes the address, the local callback follows it, but you must update the developer dashboard registration to the newly displayed/matching URL. A static DHCP lease is strongly recommended to avoid breaking OAuth callbacks.
+In automatic URL mode, OpenRC recalculates `HAMMERHEAD_PUBLIC_BASE_URL` from the current `eth0` IPv4 on service start. If DHCP changes the address, update the developer dashboard registration to match. A static DHCP lease is strongly recommended to avoid breaking OAuth callbacks.
 
 Plain HTTP exposes OAuth and MCP traffic to the LAN; use only on a trusted network or put a trusted TLS reverse proxy/VPN in front and register the resulting HTTPS callback instead.
+
+## Native updates and existing installations
+
+The installer and updater resolve the configured GitHub ref once and download the resulting full commit ID. To pin an exact source, set `var_karoo_revision` to the full GitHub commit ID before invoking the script rather than using a short SHA or branch name in that variable. For a reproducible installation, use an installer script from that same published revision. This pins the KarooMCP application archive, not the Community Scripts engine or Alpine packages.
+
+Updates probe the configured bind address and port, not the public callback URL. The native data path must be absolute, have no symlinks, and stay outside the replaceable runtime and Python directories. Before reconfiguring to a custom path, create the directory with owner `hammerhead-karoo-mcp` and mode `0700`. Its parent directories must be traversable by the service account. The helper checks access before stopping the service; it does not change ownership of arbitrary paths.
+
+Only one native update runs at a time. If an interrupted update leaves `/opt/hammerhead-karoo-mcp.update-lock`, first confirm that no update is running and resolve any remaining recovery state. Then remove the empty lock with `rmdir`. If rollback cannot prove the previous service is healthy, keep the private backup reported by the updater and resolve the failure before retrying.
+
+An application update does not replace `/etc/init.d/hammerhead-karoo-mcp` or `/usr/local/sbin/hammerhead-karoo-mcp-reconfigure`. Guests installed with an older script continue to use their existing unit and helper until an administrator refreshes both. In particular, do not rely on fixed public URLs or preserved non-default reconfigure settings on an older unit/helper. Do not rerun the fresh-install script on a guest with existing account data just to replace these files.

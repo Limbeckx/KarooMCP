@@ -1,12 +1,14 @@
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
 
-from hammerhead_karoo_mcp.auth import OAuthManager, TokenStore
+from hammerhead_karoo_mcp import auth
+from hammerhead_karoo_mcp.auth import OAuthError, OAuthManager, TokenStore
 
 
 @pytest.mark.asyncio
@@ -33,12 +35,106 @@ async def test_authorization_url_contains_exact_redirect_scope_and_one_time_stat
         await manager.http_client.aclose()
 
 
+async def test_oauth_state_expires_at_its_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    now = 100.0
+    monkeypatch.setattr(auth, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: 1_800_000_000))
+    requests = []
+
+    def token_endpoint(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"access_token": "token"})
+
+    store = TokenStore(tmp_path / "tokens.json")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(token_endpoint)) as http:
+        manager = OAuthManager("client", "secret", "http://host:3001/oauth/callback", store, http)
+        early = httpx.URL(manager.authorization_url()).params["state"]
+        stale = httpx.URL(manager.authorization_url()).params["state"]
+        # State remains valid before its 10-minute deadline.
+        now += 599
+        assert manager.consume_state(early) is True
+        fresh = httpx.URL(manager.authorization_url()).params["state"]
+        now += 1
+        with pytest.raises(OAuthError, match="Invalid, expired, or already-used OAuth state"):
+            await manager.exchange_code("code", stale)
+        assert manager.consume_state(fresh) is True
+
+    assert requests == []
+    assert not store.path.exists()
+
+
+async def test_oauth_state_capacity_evicts_oldest_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(auth, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    async with httpx.AsyncClient() as http:
+        manager = OAuthManager("client", "secret", "http://host:3001/oauth/callback", TokenStore(tmp_path / "tokens.json"), http)
+        states = [httpx.URL(manager.authorization_url()).params["state"] for _ in range(131)]
+
+        assert not any(manager.consume_state(state) for state in states[:-128])
+        assert all(manager.consume_state(state) for state in states[-128:])
+        assert not manager.consume_state(states[-1])
+
+
 def test_token_store_writes_private_file(tmp_path: Path):
     path = tmp_path / "tokens.json"
     store = TokenStore(path)
     store.save({"access_token": "a", "refresh_token": "r", "expires_in": 3600})
     assert path.stat().st_mode & 0o777 == 0o600
     assert store.load()["refresh_token"] == "r"
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        pytest.param(b"{", id="broken-json"),
+        pytest.param(b"\xff", id="invalid-utf8"),
+        pytest.param(b"[]", id="array"),
+        pytest.param(b"null", id="null"),
+        pytest.param(b"{}", id="missing-access-token"),
+        pytest.param(b'{"access_token": 123, "expires_at": 9999999999}', id="non-string-access-token"),
+        pytest.param(b'{"access_token": " ", "expires_at": 9999999999}', id="blank-access-token"),
+        pytest.param(b'{"access_token": "token\\nline", "expires_at": 9999999999}', id="invalid-bearer-text"),
+        pytest.param(b'{"access_token": "token", "refresh_token": {}}', id="non-string-refresh-token"),
+        pytest.param(b'{"access_token": "token", "refresh_token": " "}', id="blank-refresh-token"),
+        pytest.param(b'{"access_token": "token", "refresh_token": null, "expires_at": 9999999999}', id="null-refresh-token"),
+        pytest.param(b'{"access_token": "token", "expires_at": null}', id="null-expiry"),
+        pytest.param(b'{"access_token": "token", "expires_at": "later"}', id="invalid-expiry"),
+        pytest.param(b'{"access_token": "token", "expires_at": true}', id="boolean-expiry"),
+        pytest.param(b'{"access_token": "token", "expires_at": NaN}', id="non-finite-expiry"),
+        pytest.param(b'{"access_token": "token", "expires_at": 1e500}', id="overflowed-expiry"),
+        pytest.param(b'{"access_token": "token", "expires_at": 9999999999, "expires_in": "later"}', id="invalid-relative-expiry"),
+    ],
+)
+async def test_corrupt_saved_tokens_are_not_used(tmp_path: Path, contents: bytes):
+    path = tmp_path / "tokens.json"
+    path.write_bytes(contents)
+    requests = []
+
+    def token_endpoint(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"access_token": "fresh", "expires_in": 3600})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(token_endpoint)) as http:
+        manager = OAuthManager("client", "secret", "http://host:3001/oauth/callback", TokenStore(path), http)
+        with pytest.raises(OAuthError, match="reauthorize.*hammerhead_authorization_url"):
+            await manager.access_token()
+
+    assert requests == []
+    assert path.read_bytes() == contents
+
+
+@pytest.mark.parametrize("contents", [b"{", b"[]", b'{"access_token": 123}', b'{"access_token": "new", "expires_in": "later"}'])
+async def test_invalid_token_exchange_response_does_not_replace_saved_tokens(tmp_path: Path, contents: bytes):
+    store = TokenStore(tmp_path / "tokens.json")
+    store.save({"access_token": "previous"})
+    previous = store.path.read_bytes()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, content=contents))) as http:
+        manager = OAuthManager("client", "secret", "http://host:3001/oauth/callback", store, http)
+        state = httpx.URL(manager.authorization_url()).params["state"]
+        with pytest.raises(OAuthError, match="Hammerhead token response was invalid"):
+            await manager.exchange_code("new-code", state)
+        assert not manager.consume_state(state)
+
+    assert store.path.read_bytes() == previous
 
 
 def test_readers_see_previous_tokens_until_replacement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

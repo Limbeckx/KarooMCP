@@ -23,6 +23,10 @@ class SetupError(RuntimeError):
     """Raised when setup cannot produce a safe configuration."""
 
 
+class AccountRollbackError(SetupError):
+    """Raised when account state and configuration could not both be restored."""
+
+
 def detect_primary_ipv4(
     *,
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
@@ -278,10 +282,18 @@ def _switch_account(env_file: Path, previous_environment: bytes | None, state_fi
             # Reverse the token-first moves so tokens stay inactive if restoring receipts fails.
             for path in reversed(moved):
                 os.replace(backup / path.name, path)
+        except OSError as exc:
+            raise AccountRollbackError(
+                f"Could not roll back account reconfiguration; preserve the private backup at {backup}"
+            ) from exc
+        try:
             environment_backup.unlink(missing_ok=True)
             backup.rmdir()
-        except OSError as exc:
-            raise SetupError(f"Could not roll back account reconfiguration; preserve the private backup at {backup}") from exc
+        except OSError:
+            print(
+                f"Configuration restored; remove the private backup at {backup} after verifying recovery.",
+                file=stdout,
+            )
         raise
     else:
         try:
@@ -487,4 +499,4 @@ def main() -> None:
         raise SystemExit(run_setup())
     except SetupError as exc:
         print(f"Setup failed: {exc}", file=sys.stderr)
-        raise SystemExit(2) from exc
+        raise SystemExit(3 if isinstance(exc, AccountRollbackError) else 2) from exc

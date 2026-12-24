@@ -248,8 +248,11 @@ exec(compile(sys.stdin.read(), "<fixture-preflight>", "exec"))
 
 
 @pytest.mark.parametrize("rendered", [False, True])
-@pytest.mark.parametrize("setup_returncode", [0, 3])
-def test_generated_helper_preserves_settings_and_restarts_after_setup(tmp_path: Path, rendered: bool, setup_returncode: int) -> None:
+@pytest.mark.parametrize(
+    ("setup_returncode", "expected_calls"),
+    [(0, ["stop", "setup", "start"]), (2, ["stop", "setup", "start"]), (3, ["stop", "setup"])],
+)
+def test_generated_helper_preserves_settings_and_restarts_after_setup(tmp_path: Path, rendered: bool, setup_returncode: int, expected_calls: list[str]) -> None:
     helper, config, env = prepare_reconfigure(tmp_path, rendered)
     env["SETUP_RC"] = str(setup_returncode)
     config.write_text(
@@ -266,7 +269,7 @@ def test_generated_helper_preserves_settings_and_restarts_after_setup(tmp_path: 
     assert (tmp_path / "setup-args").read_text().splitlines() == [
         "--env-file", str(config), "--env-format", "shell", "--public-base-url", "https://karoo.example.test",
     ]
-    assert (tmp_path / "helper-calls").read_text().splitlines() == ["stop", "setup", "start"]
+    assert (tmp_path / "helper-calls").read_text().splitlines() == expected_calls
     assert (tmp_path / "data-probe").read_text() == str(tmp_path / "private Karoo state's directory")
     assert (tmp_path / "setup-data-dir").read_text() == (tmp_path / "data-probe").read_text() + "\n"
 

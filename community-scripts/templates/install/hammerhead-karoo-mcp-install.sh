@@ -5,6 +5,7 @@
 # License: MIT | https://github.com/community-scripts/DevScripts/raw/main/LICENSE
 # Source: @@REPOSITORY_URL@@
 
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 source /dev/stdin <<<"$FUNCTIONS_FILE_PATH"
 color
 verb_ip6
@@ -141,6 +142,12 @@ esac
 unset HAMMERHEAD_DATA_DIR
 rc-service hammerhead-karoo-mcp stop
 restart_service() {
+ status=$?
+ trap - EXIT
+ if [ "$status" -eq 3 ]; then
+  printf '%s\n' "Setup rollback is incomplete; the service was left stopped. Restore the reported private recovery backup before retrying." >&2
+  exit "$status"
+ fi
  rc-service hammerhead-karoo-mcp start
 }
 trap restart_service EXIT

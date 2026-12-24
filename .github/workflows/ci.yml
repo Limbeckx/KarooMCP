@@ -33,5 +33,21 @@ jobs:
           bash -n ct/hammerhead-karoo-mcp.sh
           bash -n install/hammerhead-karoo-mcp-install.sh
           shellcheck -x -e SC1090 ct/hammerhead-karoo-mcp.sh install/hammerhead-karoo-mcp-install.sh
-      - name: Build Alpine container
-        run: docker build -t karoo-mcp:test .
+      - name: Build and smoke-test Alpine container
+        run: |
+          docker build -t karoo-mcp:test .
+          container="$(docker run -d \
+            -e HAMMERHEAD_CLIENT_ID=test-client \
+            -e HAMMERHEAD_CLIENT_SECRET=test-secret \
+            -e HAMMERHEAD_MCP_API_KEY=test-key-with-at-least-16-characters \
+            -e HAMMERHEAD_PUBLIC_BASE_URL=http://127.0.0.1:3001 \
+            karoo-mcp:test)"
+          trap 'docker logs "$container" >&2 || true; docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 30); do
+            if docker exec "$container" wget -qO- -T 2 http://127.0.0.1:3001/health; then
+              exit 0
+            fi
+            docker ps --filter "id=$container" --filter status=exited --quiet | grep -q . && break
+            sleep 1
+          done
+          exit 1

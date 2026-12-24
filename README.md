@@ -113,14 +113,14 @@ For production, run under OpenRC or another supervisor as an unprivileged user, 
 
 ## Development and lock strategy
 
-`pyproject.toml` is the dependency source; `uv.lock` is the reproducible application/development lock. Refresh intentionally with `uv lock --upgrade`, review the diff, then test. Docker installs from the checked lock with `uv sync --frozen --no-dev` on Alpine.
+`pyproject.toml` is the dependency source; `uv.lock` is the reproducible application/development lock. Refresh intentionally with `uv lock --upgrade`, review the diff, then test. Native and Docker production installs use `--no-editable`; Docker creates its environment directly at `/venv`.
 
 ```sh
 uv sync --extra test --frozen
 uv run --frozen pytest -q
 ```
 
-Tests use an in-process mock HTTP transport and never contact Hammerhead.
+Tests use mock HTTP transport for provider behavior and never contact Hammerhead. Packaging tests additionally execute the installed console command and local HTTP routes. A real Proxmox LXC/OpenRC installation and a Docker daemon are still required for full deployment verification.
 
 ## Security notes
 
@@ -128,6 +128,7 @@ Tests use an in-process mock HTTP transport and never contact Hammerhead.
 - OAuth state is random, one-time, and held in memory; a server restart invalidates outstanding authorization URLs.
 - Client credentials are sent as form fields to the documented token endpoint; HTTP Basic authentication is not assumed.
 - Token and idempotency files are written with mode `0600`; the data directory should be accessible only to the service account.
+- The Community Scripts installation keeps application code and managed Python under `/opt`, owned by root and read-only to the service account. `/etc/hammerhead-karoo-mcp.env` is root-owned mode `0600`; only `/var/lib/hammerhead-karoo-mcp` is writable by the service account.
 - Plain HTTP exposes MCP traffic and OAuth codes to the LAN. Prefer HTTPS through a reverse proxy where possible and register that HTTPS callback exactly.
 - `/mcp` requires a constant-time-checked bearer key. Also bind/firewall it to trusted clients or place it behind a TLS reverse proxy/VPN; plain HTTP exposes that key on the LAN.
 - API error bodies are not returned, to avoid leaking provider details or tokens.

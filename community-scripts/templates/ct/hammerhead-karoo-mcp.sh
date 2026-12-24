@@ -29,41 +29,102 @@ color
 catch_errors
 
 update_alpine() {
- msg_info "Preparing Hammerhead Karoo MCP update"
- rm -rf /opt/hammerhead-karoo-mcp.new /opt/hammerhead-karoo-mcp.old
- mkdir -p /opt/hammerhead-karoo-mcp.new
- curl -fsSL "@@SOURCE_ARCHIVE_URL@@" | tar -xz --strip-components=1 -C /opt/hammerhead-karoo-mcp.new
- cd /opt/hammerhead-karoo-mcp.new || exit 1
- PYTHON_VERSION="3.12" setup_uv
- $STD uv sync --frozen --no-dev
- chown -R hammerhead-karoo-mcp:hammerhead-karoo-mcp /opt/hammerhead-karoo-mcp.new
- msg_ok "Prepared Hammerhead Karoo MCP update"
+ local app_dir="/opt/hammerhead-karoo-mcp"
+ local staging_dir="/opt/hammerhead-karoo-mcp.new"
+ local previous_dir="/opt/hammerhead-karoo-mcp.old"
+ local config_file="/etc/hammerhead-karoo-mcp.env"
+ local config_backup=""
+ local swapped=0
+ local update_healthy=0
 
- create_backup /etc/hammerhead-karoo-mcp.env /var/lib/hammerhead-karoo-mcp
+ rollback_update() {
+  local message=$1
+  rc-service hammerhead-karoo-mcp stop >/dev/null 2>&1 || true
+  if [[ -n "$config_backup" && -f "$config_backup" ]]; then
+   if ! cp -a "$config_backup" "$config_file"; then
+    msg_error "Update failed and the previous configuration could not be restored: $message"
+    return 1
+   fi
+   rm -f "$config_backup" || true
+  fi
+  if [[ "$swapped" == "1" && -d "$previous_dir" ]]; then
+   if ! rm -rf "$app_dir"; then
+    msg_error "Update failed and the incomplete installation could not be removed: $message"
+    return 1
+   fi
+   if ! mv "$previous_dir" "$app_dir"; then
+    msg_error "Update failed and the previous installation could not be restored: $message"
+    return 1
+   fi
+  fi
+  if ! rc-service hammerhead-karoo-mcp start; then
+   msg_error "Update failed and the previous Hammerhead Karoo MCP service could not be restarted: $message"
+   return 1
+  fi
+  msg_error "$message; previous installation restored"
+  return 1
+ }
+
+ msg_info "Preparing Hammerhead Karoo MCP update"
+ if ! rm -rf "$staging_dir" || ! mkdir -p "$staging_dir"; then
+  msg_error "Could not prepare the update staging directory; existing installation left unchanged"
+  return 1
+ fi
+ if ! curl -fsSL "@@SOURCE_ARCHIVE_URL@@" | tar -xz --strip-components=1 -C "$staging_dir"; then
+  msg_error "Could not download the Hammerhead Karoo MCP update; existing installation left unchanged"
+  return 1
+ fi
+ if ! PYTHON_VERSION="3.12" UV_PYTHON_INSTALL_DIR="/opt/hammerhead-karoo-mcp-python" setup_uv; then
+  msg_error "Could not prepare Python; existing installation left unchanged"
+  return 1
+ fi
+ export UV_PYTHON_INSTALL_DIR="/opt/hammerhead-karoo-mcp-python"
+
  msg_info "Installing Hammerhead Karoo MCP update"
- rc-service hammerhead-karoo-mcp stop
- mv /opt/hammerhead-karoo-mcp /opt/hammerhead-karoo-mcp.old
- mv /opt/hammerhead-karoo-mcp.new /opt/hammerhead-karoo-mcp
- restore_backup
- UPDATE_HEALTHY=0
+ rc-service hammerhead-karoo-mcp stop || return 1
+ if ! config_backup="$(mktemp /opt/hammerhead-karoo-mcp.env.update-backup.XXXXXX)" || ! cp -a "$config_file" "$config_backup" || ! rm -rf "$previous_dir"; then
+  rc-service hammerhead-karoo-mcp start || true
+  if [[ -n "$config_backup" ]]; then rm -f "$config_backup" || true; fi
+  msg_error "Could not prepare the update; previous installation left active"
+  return 1
+ fi
+ if ! mv "$app_dir" "$previous_dir"; then
+  rc-service hammerhead-karoo-mcp start || true
+  rm -f "$config_backup" || true
+  msg_error "Could not stage the previous installation; active installation left unchanged"
+  return 1
+ fi
+ swapped=1
+ if ! mv "$staging_dir" "$app_dir"; then
+  rollback_update "Could not activate the Hammerhead Karoo MCP update"
+  return 1
+ fi
+ if ! cd "$app_dir" || ! $STD uv sync --frozen --no-dev --no-editable --python 3.12 || ! chown -R root:root "$app_dir" "$UV_PYTHON_INSTALL_DIR" || ! chmod -R a=rX "$app_dir" "$UV_PYTHON_INSTALL_DIR" || ! chmod 0755 "$app_dir" "$app_dir/.venv" "$app_dir/.venv/bin" || ! chown root:root "$config_file" || ! chmod 0600 "$config_file"; then
+  rollback_update "Could not install the Hammerhead Karoo MCP update"
+  return 1
+ fi
  if rc-service hammerhead-karoo-mcp start; then
   for _ in $(seq 1 30); do
-   if curl -fsS http://127.0.0.1:3001/health >/dev/null; then
-    UPDATE_HEALTHY=1
+  if curl -fsS --connect-timeout 2 --max-time 3 http://127.0.0.1:3001/health >/dev/null; then
+   update_healthy=1
     break
    fi
    sleep 1
   done
  fi
- if [[ "$UPDATE_HEALTHY" != "1" ]]; then
-  rc-service hammerhead-karoo-mcp stop >/dev/null 2>&1 || true
-  rm -rf /opt/hammerhead-karoo-mcp
-  mv /opt/hammerhead-karoo-mcp.old /opt/hammerhead-karoo-mcp
-  rc-service hammerhead-karoo-mcp start
-  msg_error "Update failed health check; restored the previous Hammerhead Karoo MCP version"
-  exit 1
+ if [[ "$update_healthy" != "1" ]]; then
+  rollback_update "Update failed health check"
+  return 1
  fi
- rm -rf /opt/hammerhead-karoo-mcp.old
+ if ! rm -rf "$previous_dir"; then
+  rm -f "$config_backup" || true
+  msg_error "Update is healthy, but the previous installation directory could not be removed"
+  return 1
+ fi
+ if ! rm -f "$config_backup"; then
+  msg_error "Update is healthy, but the temporary configuration backup could not be removed"
+  return 1
+ fi
  msg_ok "Updated Hammerhead Karoo MCP"
 }
 

@@ -39,6 +39,12 @@ class Settings(BaseSettings):
         return f"{self.public_base_url.rstrip('/')}/oauth/callback"
 
 
+def _encode_receipts(receipts: object) -> bytes:
+    if not isinstance(receipts, dict) or any(not isinstance(receipt, dict) for receipt in receipts.values()):
+        raise ValueError("Receipts must be a JSON object of receipt objects")
+    return json.dumps(receipts, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
 class Service:
     def __init__(self, api: Any, oauth: OAuthManager | None, receipts_path: Path):
         self.api = api
@@ -56,16 +62,26 @@ class Service:
         return {"authorization_url": self.oauth.authorization_url(), "redirect_uri": self.oauth.redirect_uri}
 
     def _receipts(self) -> dict:
-        if not self.receipts_path.exists():
+        recovery = (
+            "Saved workout receipts are corrupt or unreadable; "
+            f"repair or restore {self.receipts_path.name} before retrying"
+        )
+        try:
+            receipts = json.loads(self.receipts_path.read_text(encoding="utf-8"))
+            _encode_receipts(receipts)
+        except FileNotFoundError:
             return {}
-        return json.loads(self.receipts_path.read_text())
+        except (OSError, TypeError, ValueError, RecursionError) as exc:
+            raise RuntimeError(recovery) from exc
+        return receipts
 
     def _save_receipts(self, receipts: dict) -> None:
+        content = _encode_receipts(receipts)
         self.receipts_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         temporary = self.receipts_path.with_suffix(".tmp")
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as handle:
-            json.dump(receipts, handle)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
         os.replace(temporary, self.receipts_path)
         os.chmod(self.receipts_path, 0o600)
 
@@ -80,7 +96,13 @@ class Service:
                 return {**receipts[key], "idempotent_replay": True}
             result = await self.api.create_workout(content, planned_date)
             receipts[key] = result
-            self._save_receipts(receipts)
+            try:
+                self._save_receipts(receipts)
+            except (OSError, TypeError, ValueError, RecursionError) as exc:
+                raise RuntimeError(
+                    "Hammerhead reported success, but the workout receipt could not be recorded; "
+                    "check Hammerhead before retrying to avoid a duplicate"
+                ) from exc
             return result
 
     async def update(self, workout_id: str, workout: Workout, planned_date: date, confirm: bool) -> dict:

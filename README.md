@@ -37,7 +37,7 @@ The generated MCP bearer key is stored in
 - OAuth callback: `http://HOST:3001/oauth/callback`
 - Health: `http://HOST:3001/health`
 
-The MCP endpoint requires `Authorization: Bearer <HAMMERHEAD_MCP_API_KEY>`.
+Send the `Authorization` header with `Bearer ` followed by `HAMMERHEAD_MCP_API_KEY`.
 The health and OAuth callback routes remain public so Hammerhead can complete
 the authorization redirect.
 
@@ -51,9 +51,9 @@ Register the exact callback URI with Hammerhead. For a host at `192.168.1.81`, t
 - `hammerhead_update_workout`
 - `hammerhead_delete_workout`
 
-Every create/update/delete requires `confirm=true`. Create uses a stable SHA-256 of date plus generated ZWO bytes and persists successful receipts, preventing exact duplicate submissions on one server/data volume. Update and delete need a workout ID returned by create or otherwise known to the user.
+Every create/update/delete requires `confirm=true`. One server instance serializes creates and reuses a saved receipt for the exact date and generated workout. Update and delete need a workout ID returned by create or otherwise known to the user. See [Limitations](#limitations) for what happens if a receipt is lost.
 
-Workout steps are a discriminated JSON array:
+Workout steps are a discriminated JSON array. Durations and repeat counts must be positive JSON integers, not strings or booleans. Workout text must be valid in XML 1.0.
 
 ```json
 {
@@ -84,9 +84,7 @@ Set `HAMMERHEAD_PUBLIC_BASE_URL` to the LAN-reachable scheme, host, and port. It
 
 Then invoke `hammerhead_authorization_url` through MCP, open the returned URL in a browser, and complete consent. Hammerhead redirects directly to this Linux host.
 
-For Hermes, connect to `http://HOST:3001/mcp` and configure the static header
-`Authorization: Bearer <HAMMERHEAD_MCP_API_KEY>`. Keep this MCP key separate
-from the Hammerhead client secret.
+For Hermes, connect to `http://HOST:3001/mcp`. Configure the static `Authorization` header with `Bearer ` followed by the MCP API key. Keep it separate from the Hammerhead client secret.
 
 ## Native Alpine Linux
 
@@ -98,18 +96,20 @@ python3 -m venv .venv
 . .venv/bin/activate
 pip install --upgrade pip
 pip install .
-hammerhead-karoo-mcp-setup --env-file .env --data-dir ./data
+hammerhead-karoo-mcp-setup --env-file .env --env-format shell --data-dir "$PWD/data"
 # The setup command detects the primary IPv4, shows the exact URLs, and prompts
 # visibly for client ID while hiding client-secret input.
 set -a; . ./.env; set +a
 hammerhead-karoo-mcp
 ```
 
-For unattended setup, pass `--non-interactive` and provide `HAMMERHEAD_CLIENT_ID` and `HAMMERHEAD_CLIENT_SECRET` in the process environment. `--ip`, `--port`, `--host`, `--env-file`, and `--data-dir` are configurable. Avoid `--client-secret` when an environment variable is possible because command arguments may be visible to other users. Reconfiguration preserves the separately generated MCP API key.
+For unattended setup, pass `--non-interactive` and provide `HAMMERHEAD_CLIENT_ID` and `HAMMERHEAD_CLIENT_SECRET` in the process environment, not on the command line. The setup CLI preserves an existing MCP API key in both plain `.env` and generated `export` formats. Use `--env-format shell` for a file sourced by a shell, or `--env-format dotenv` for literal dotenv values. Shell mode accepts static assignments, not expansion or commands. Setup retains the configured bind host, port, and data directory unless you override them. Use `--public-base-url` to set a fixed public URL or `--auto-public-base-url` to resume IPv4 detection.
+
+Stop the server before reconfiguring and use the same environment file and data directory it runs with. Setup will not clear or reactivate existing tokens or receipts if it cannot match them to the previous configuration, including its absolute data path. Restore the verified previous configuration or explicitly choose an empty data directory. When changing credentials by hand or in Docker, do not reuse an old account’s data volume: changing environment variables alone does not reset its tokens or receipts.
 
 The setup command configures the server's local `HAMMERHEAD_PUBLIC_BASE_URL`; it cannot change the developer application in Hammerhead. Hammerhead's documented API has no endpoint for registered redirect URLs, so you must register the displayed exact callback in Hammerhead's developer dashboard.
 
-For production, run under OpenRC or another supervisor as an unprivileged user, keep `data/` private, and terminate TLS at a trusted LAN reverse proxy if the network is not fully trusted. The Community Scripts OpenRC service recalculates its local URL from `eth0` at each start. If DHCP changes the address, update the Hammerhead dashboard callback to match; a static DHCP lease is recommended.
+For production, run under OpenRC or another supervisor as an unprivileged user, keep `data/` private, and terminate TLS at a trusted LAN reverse proxy if the network is not fully trusted. The Community Scripts OpenRC service recalculates automatic URLs from `eth0` at start and preserves fixed URLs. Existing guests using an older OpenRC unit and reconfigure helper need to refresh those files separately; see the [native update notes](community-scripts/README.md#native-updates-and-existing-installations). If DHCP changes an automatic URL, update the Hammerhead callback registration; a static lease is recommended.
 
 ## Development and lock strategy
 
@@ -120,15 +120,15 @@ uv sync --extra test --frozen
 uv run --frozen pytest -q
 ```
 
-Tests use mock HTTP transport for provider behavior and never contact Hammerhead. Packaging tests additionally execute the installed console command and local HTTP routes. A real Proxmox LXC/OpenRC installation and a Docker daemon are still required for full deployment verification.
+Automated provider tests use mock HTTP and never contact Hammerhead. GitHub CI builds and starts the Alpine Docker image. A fresh unprivileged Alpine/OpenRC Proxmox LXC, reboot, update, and forced rollback were tested at revision `42e0309` using the default configuration. That does not verify later revisions or alternate settings on Proxmox. Physical ARM64 and live Hammerhead OAuth/workout testing remain open.
 
 ## Security notes
 
 - Never put credentials in Git, tool arguments, chat transcripts, or image layers. `.env` and `data/` are ignored.
-- OAuth state is random, one-time, and held in memory; a server restart invalidates outstanding authorization URLs.
+- OAuth authorization URLs expire after 10 minutes and can be used once. At most 128 are pending per server; a restart invalidates them.
 - Client credentials are sent as form fields to the documented token endpoint; HTTP Basic authentication is not assumed.
 - Token and idempotency files are written with mode `0600`; the data directory should be accessible only to the service account.
-- The Community Scripts installation keeps application code and managed Python under `/opt`, owned by root and read-only to the service account. `/etc/hammerhead-karoo-mcp.env` is root-owned mode `0600`; only `/var/lib/hammerhead-karoo-mcp` is writable by the service account.
+- The Community Scripts installation keeps the application and managed Python root-owned under `/opt`. `/etc/hammerhead-karoo-mcp.env` is root-owned mode `0600`. The service writes state only to its private data directory (default `/var/lib/hammerhead-karoo-mcp`).
 - Plain HTTP exposes MCP traffic and OAuth codes to the LAN. Prefer HTTPS through a reverse proxy where possible and register that HTTPS callback exactly.
 - `/mcp` requires a constant-time-checked bearer key. Also bind/firewall it to trusted clients or place it behind a TLS reverse proxy/VPN; plain HTTP exposes that key on the LAN.
 - API error bodies are not returned, to avoid leaking provider details or tokens.
@@ -137,4 +137,4 @@ Tests use mock HTTP transport for provider behavior and never contact Hammerhead
 
 Hammerhead accepts `.zwo` and `.fit`; this server generates and uploads ZWO only. There is no remote reconciliation or workout listing because the API contract provides no list/read endpoint.
 
-Run only one server instance per data directory. Concurrent creates are serialized within that instance. Idempotency relies on a saved receipt for the exact date and payload; it cannot detect an upload Hammerhead accepted if the response or local receipt was lost.
+Run only one server instance per data directory. Concurrent creates are serialized within that instance. Idempotency relies on a saved receipt for the exact date and payload; it cannot detect an upload Hammerhead accepted if the response or local receipt was lost. Corrupt saved receipts block creates until they are restored or repaired. If saved OAuth tokens are corrupt, reauthorize instead of editing them by hand.

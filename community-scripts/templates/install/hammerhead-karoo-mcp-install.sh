@@ -16,19 +16,23 @@ update_os
 setup_alpine() {
  msg_info "Installing Dependencies"
  $STD apk add --no-cache ca-certificates curl tar
+ export UV_PYTHON_INSTALL_DIR="/opt/hammerhead-karoo-mcp-python"
  PYTHON_VERSION="3.12" setup_uv
+ install -d -m 0755 "$UV_PYTHON_INSTALL_DIR"
  msg_ok "Installed Dependencies"
 
  msg_info "Installing Hammerhead Karoo MCP"
  mkdir -p /opt/hammerhead-karoo-mcp
  curl -fsSL "@@SOURCE_ARCHIVE_URL@@" | tar -xz --strip-components=1 -C /opt/hammerhead-karoo-mcp
  cd /opt/hammerhead-karoo-mcp || exit 1
- $STD uv sync --frozen --no-dev
+ $STD uv sync --frozen --no-dev --no-editable --python 3.12
  addgroup -S hammerhead-karoo-mcp
  adduser -S -D -H -h /var/lib/hammerhead-karoo-mcp -s /sbin/nologin -G hammerhead-karoo-mcp hammerhead-karoo-mcp
  install -d -o hammerhead-karoo-mcp -g hammerhead-karoo-mcp -m 0700 /var/lib/hammerhead-karoo-mcp
  chmod 0700 /var/lib/hammerhead-karoo-mcp
- chown -R hammerhead-karoo-mcp:hammerhead-karoo-mcp /opt/hammerhead-karoo-mcp
+ chown -R root:root /opt/hammerhead-karoo-mcp "$UV_PYTHON_INSTALL_DIR"
+ chmod -R a=rX /opt/hammerhead-karoo-mcp "$UV_PYTHON_INSTALL_DIR"
+ chmod 0755 /opt/hammerhead-karoo-mcp /opt/hammerhead-karoo-mcp/.venv /opt/hammerhead-karoo-mcp/.venv/bin
  msg_ok "Installed Hammerhead Karoo MCP"
 
  LXC_IP="$(ip -4 -o addr show dev eth0 | awk 'NR == 1 {split($4, address, "/"); print address[1]}')"
@@ -51,7 +55,7 @@ setup_alpine() {
   HAMMERHEAD_CLIENT_ID="${var_client_id:-}" HAMMERHEAD_CLIENT_SECRET="${var_client_secret:-}" \
    .venv/bin/hammerhead-karoo-mcp-setup "${SETUP_ARGS[@]}"
  fi
- chown hammerhead-karoo-mcp:hammerhead-karoo-mcp /etc/hammerhead-karoo-mcp.env
+ chown root:root /etc/hammerhead-karoo-mcp.env
  chmod 0600 /etc/hammerhead-karoo-mcp.env
  msg_ok "Configured Hammerhead Karoo MCP"
 
@@ -62,11 +66,12 @@ if [ "$(id -u)" -ne 0 ]; then
  echo "hammerhead-karoo-mcp-reconfigure must be run as root" >&2
  exit 1
 fi
+export UV_PYTHON_INSTALL_DIR="/opt/hammerhead-karoo-mcp-python"
 /opt/hammerhead-karoo-mcp/.venv/bin/hammerhead-karoo-mcp-setup \
  --env-file /etc/hammerhead-karoo-mcp.env \
  --data-dir /var/lib/hammerhead-karoo-mcp \
  --port 3001 "$@"
-chown hammerhead-karoo-mcp:hammerhead-karoo-mcp /etc/hammerhead-karoo-mcp.env
+chown root:root /etc/hammerhead-karoo-mcp.env
 chmod 0600 /etc/hammerhead-karoo-mcp.env
 rc-service hammerhead-karoo-mcp restart
 EOF
@@ -107,12 +112,12 @@ EOF
 
  msg_info "Checking Hammerhead Karoo MCP health"
  for _ in $(seq 1 30); do
-  if curl -fsS http://127.0.0.1:3001/health >/dev/null; then
+  if curl -fsS --connect-timeout 2 --max-time 3 http://127.0.0.1:3001/health >/dev/null; then
    break
   fi
   sleep 1
  done
- curl -fsS http://127.0.0.1:3001/health >/dev/null
+ curl -fsS --connect-timeout 2 --max-time 3 http://127.0.0.1:3001/health >/dev/null
  msg_ok "Hammerhead Karoo MCP is healthy"
 
  echo -e "${INFO}${YW}MCP endpoint:${CL} ${BGN}http://${LXC_IP}:3001/mcp${CL}"

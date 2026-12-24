@@ -6,6 +6,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from hammerhead_karoo_mcp.server import Service, Settings, build_app
+from hammerhead_karoo_mcp.api import HammerheadAPIError
 from hammerhead_karoo_mcp.workouts import Workout
 
 
@@ -36,6 +37,18 @@ async def test_mutations_require_confirmation_and_create_is_idempotent(tmp_path:
     assert first == {"id": "created-1"}
     assert second["idempotent_replay"] is True
     assert api.creates == 1
+
+
+@pytest.mark.asyncio
+async def test_service_rejects_unsafe_workout_id_before_calling_api(tmp_path: Path):
+    api = FakeAPI()
+    service = Service(api=api, oauth=None, receipts_path=tmp_path / "receipts.json")
+    workout = Workout.model_validate({"name": "Tempo", "steps": [{"type": "steady", "duration_seconds": 300, "power": 0.8}]})
+
+    with pytest.raises(HammerheadAPIError, match="Invalid workout ID"):
+        await service.update("../other", workout, date(2027, 1, 2), True)
+    with pytest.raises(HammerheadAPIError, match="Invalid workout ID"):
+        await service.delete("../other", True)
 
 
 def test_health_and_oauth_callback_reject_bad_state(tmp_path: Path):

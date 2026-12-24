@@ -1,0 +1,44 @@
+{
+  "name": "Hammerhead Karoo MCP",
+  "slug": "hammerhead-karoo-mcp",
+  "categories": [0],
+  "date_created": "2026-12-24",
+  "type": "ct",
+  "updateable": true,
+  "privileged": false,
+  "interface_port": 3001,
+  "documentation": "https://github.com/Limbeckx/KarooMCP",
+  "website": "https://github.com/Limbeckx/KarooMCP",
+  "repository": "https://github.com/Limbeckx/KarooMCP",
+  "architectures": ["amd64", "arm64"],
+  "platforms": ["pve"],
+  "description": "Run a native Alpine Streamable HTTP MCP server for authorizing with Hammerhead and managing structured Karoo workouts.",
+  "install_methods": [
+    {
+      "type": "default",
+      "script": "ct/hammerhead-karoo-mcp.sh",
+      "config_path": "/etc/hammerhead-karoo-mcp.env",
+      "resources": {
+        "cpu": 1,
+        "ram": 512,
+        "hdd": 3,
+        "os": "Alpine",
+        "version": "3.24"
+      }
+    }
+  ],
+  "default_credentials": {
+    "username": null,
+    "password": null
+  },
+  "notes": [
+    {
+      "text": "Register the displayed exact callback URL in Hammerhead's developer dashboard; the documented API cannot update redirect URLs automatically.",
+      "type": "warning"
+    },
+    {
+      "text": "The MCP endpoint is on TCP port 3001 and requires the generated bearer key stored in /etc/hammerhead-karoo-mcp.env.",
+      "type": "info"
+    }
+  ]
+}

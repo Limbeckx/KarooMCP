@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install locked dependencies
+        run: uv sync --extra test --frozen
+      - name: Run tests
+        run: uv run --frozen pytest -q
+      - name: Validate Python and package files
+        run: |
+          uv run --frozen python -m compileall -q src tests community-scripts
+          python -m json.tool json/hammerhead-karoo-mcp.json >/dev/null
+          git diff --check
+      - name: Validate Proxmox scripts
+        run: |
+          bash -n ct/hammerhead-karoo-mcp.sh
+          bash -n install/hammerhead-karoo-mcp-install.sh
+          shellcheck -x -e SC1090 ct/hammerhead-karoo-mcp.sh install/hammerhead-karoo-mcp-install.sh
+      - name: Build Alpine container
+        run: docker build -t karoo-mcp:test .

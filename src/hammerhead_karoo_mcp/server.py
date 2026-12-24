@@ -18,7 +18,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from .api import HammerheadClient
+from .api import HammerheadClient, _workout_path_id
 from .auth import OAuthError, OAuthManager, TokenStore
 from .workouts import Workout, render_zwo
 
@@ -83,12 +83,14 @@ class Service:
     async def update(self, workout_id: str, workout: Workout, planned_date: date, confirm: bool) -> dict:
         if not confirm:
             raise ValueError("Mutation refused: set confirm=true")
-        return await self.api.update_workout(workout_id, render_zwo(workout), planned_date)
+        path_id = _workout_path_id(workout_id)
+        return await self.api.update_workout(path_id, render_zwo(workout), planned_date)
 
     async def delete(self, workout_id: str, confirm: bool) -> dict:
         if not confirm:
             raise ValueError("Mutation refused: set confirm=true")
-        return await self.api.delete_workout(workout_id)
+        path_id = _workout_path_id(workout_id)
+        return await self.api.delete_workout(path_id)
 
 
 def build_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = None):

@@ -2,12 +2,34 @@
 from __future__ import annotations
 
 from datetime import date
+import re
+from urllib.parse import unquote
 
 import httpx
 
 from .auth import OAuthManager
 
 API_BASE = "https://api.hammerhead.io/v1/api"
+_WORKOUT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}")
+_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+
+
+def _workout_path_id(workout_id: str) -> str:
+    """Return an unchanged, single safe path segment or reject the ID."""
+    if (
+        not isinstance(workout_id, str)
+        or not _WORKOUT_ID_RE.fullmatch(workout_id)
+        or workout_id in {".", ".."}
+        or _PERCENT_RE.search(workout_id)
+    ):
+        raise HammerheadAPIError("Invalid workout ID")
+    try:
+        decoded = unquote(workout_id, errors="strict")
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HammerheadAPIError("Invalid workout ID") from exc
+    if decoded != workout_id or decoded in {".", ".."} or any(char in decoded for char in "/\\?#"):
+        raise HammerheadAPIError("Invalid workout ID")
+    return workout_id
 
 
 class HammerheadAPIError(RuntimeError):
@@ -35,9 +57,11 @@ class HammerheadClient:
         return response.json()
 
     async def update_workout(self, workout_id: str, content: bytes, planned_date: date) -> dict:
-        response = await self._request("PUT", f"/workouts/{workout_id}/file", planned_date=planned_date, content=content)
+        path_id = _workout_path_id(workout_id)
+        response = await self._request("PUT", f"/workouts/{path_id}/file", planned_date=planned_date, content=content)
         return response.json()
 
     async def delete_workout(self, workout_id: str) -> dict:
-        await self._request("DELETE", f"/workouts/{workout_id}")
+        path_id = _workout_path_id(workout_id)
+        await self._request("DELETE", f"/workouts/{path_id}")
         return {"deleted": True, "id": workout_id}

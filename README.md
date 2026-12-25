@@ -53,7 +53,9 @@ Register the exact callback URI with Hammerhead. For a host at `192.168.1.81`, t
 
 Every create/update/delete requires `confirm=true`. One server instance serializes creates and reuses a saved receipt for the exact date and generated workout. Update and delete need a workout ID returned by create or otherwise known to the user. See [Limitations](#limitations) for what happens if a receipt is lost.
 
-Workout steps are a discriminated JSON array. Durations and repeat counts must be positive JSON integers, not strings or booleans. Workout text must be valid in XML 1.0.
+Workout steps are a discriminated JSON array. Durations and repeat counts must be positive JSON integers, not strings or booleans. Workout text must be valid in XML 1.0 and fit within FIT string limits. Create and update upload FIT (`workout.fit`); ZWO generation is retained only as a deprecated compatibility helper for old receipt matching and tests.
+
+Power values are FTP fractions (`0.85` means 85% FTP). HR ranges use integer bpm and are encoded as FIT absolute HR values (`bpm + 100`). Each step requires exactly one power or HR target. A target-less `free_ride` is not supported for FIT because Hammerhead ignores open FIT steps without targets.
 
 ```json
 {
@@ -63,7 +65,7 @@ Workout steps are a discriminated JSON array. Durations and repeat counts must b
     {"type":"warmup", "duration_seconds":600, "power_low":0.45, "power_high":0.75},
     {"type":"steady", "duration_seconds":600, "power":0.88},
     {"type":"intervals", "repeats":5, "on_seconds":180, "off_seconds":180, "on_power":1.15, "off_power":0.5},
-    {"type":"free_ride", "duration_seconds":300},
+    {"type":"steady", "duration_seconds":300, "hr_low":130, "hr_high":145},
     {"type":"cooldown", "duration_seconds":600, "power_low":0.7, "power_high":0.4}
   ]
 }
@@ -135,6 +137,6 @@ Automated provider tests use mock HTTP and never contact Hammerhead. GitHub CI b
 
 ## Limitations
 
-Hammerhead accepts `.zwo` and `.fit`; this server generates and uploads ZWO only. There is no remote reconciliation or workout listing because the API contract provides no list/read endpoint.
+Hammerhead accepts `.zwo` and `.fit`; this server generates and uploads FIT only so HR ranges are preserved. There is no remote reconciliation or workout listing because the API contract provides no list/read endpoint.
 
 Run only one server instance per data directory. Concurrent creates are serialized within that instance. Idempotency relies on a saved receipt for the exact date and payload; it cannot detect an upload Hammerhead accepted if the response or local receipt was lost. Corrupt saved receipts block creates until they are restored or repaired. If saved OAuth tokens are corrupt, reauthorize instead of editing them by hand.

@@ -28,7 +28,8 @@ async def test_mock_hammerhead_oauth_refresh_and_workout_lifecycle(tmp_path: Pat
         assert request.headers["authorization"] == "Bearer fresh"
         if request.method == "POST":
             assert request.url.params["plannedDate"] == "2027-01-02"
-            assert b'name="file"; filename="workout.zwo"' in request.content
+            assert b'name="file"; filename="workout.fit"' in request.content
+            assert b'Content-Type: application/vnd.ant.fit' in request.content
             return httpx.Response(201, json={"id": "w-1"})
         if request.method == "PUT":
             assert request.url.path == "/v1/api/workouts/w-1/file"
@@ -44,8 +45,8 @@ async def test_mock_hammerhead_oauth_refresh_and_workout_lifecycle(tmp_path: Pat
     await oauth.exchange_code("code-123", state)
     client = HammerheadClient(oauth, api_base="https://api.hammerhead.io/v1/api")
 
-    created = await client.create_workout(b"<workout_file/>", date(2027, 1, 2))
-    updated = await client.update_workout("w-1", b"<workout_file/>", date(2027, 1, 3))
+    created = await client.create_workout(b"fitness", date(2027, 1, 2))
+    updated = await client.update_workout("w-1", b"fitness", date(2027, 1, 3))
     deleted = await client.delete_workout("w-1")
 
     assert created == {"id": "w-1"}
@@ -94,7 +95,7 @@ async def test_invalid_workout_ids_are_rejected_before_any_request(tmp_path: Pat
 
     with pytest.raises(HammerheadAPIError, match="Invalid workout ID"):
         if method == "update_workout":
-            await client.update_workout(workout_id, b"<workout_file/>", date(2027, 1, 3))
+            await client.update_workout(workout_id, b"fitness", date(2027, 1, 3))
         else:
             await client.delete_workout(workout_id)
 
@@ -119,7 +120,7 @@ async def test_valid_workout_ids_remain_single_unchanged_path_segments(tmp_path:
     oauth = OAuthManager("client", "secret", "http://host:3001/oauth/callback", store, http)
     client = HammerheadClient(oauth)
 
-    await client.update_workout(workout_id, b"<workout_file/>", date(2027, 1, 3))
+    await client.update_workout(workout_id, b"fitness", date(2027, 1, 3))
     await client.delete_workout(workout_id)
 
     assert [request.url.path for request in requests] == [

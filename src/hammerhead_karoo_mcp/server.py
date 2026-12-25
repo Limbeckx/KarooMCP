@@ -21,7 +21,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from .api import HammerheadClient, _workout_path_id
 from .auth import OAuthError, OAuthManager, TokenStore
-from .workouts import Workout, render_zwo
+from .workouts import Intervals, Workout, render_fit, render_zwo
 
 
 class Settings(BaseSettings):
@@ -88,10 +88,26 @@ class Service:
     async def create(self, workout: Workout, planned_date: date, confirm: bool) -> dict:
         if not confirm:
             raise ValueError("Mutation refused: set confirm=true")
-        content = render_zwo(workout)
-        key = hashlib.sha256(planned_date.isoformat().encode() + b"\0" + content).hexdigest()
+        content = None
+        key = None
         async with self._create_lock:
             receipts = self._receipts()
+            legacy_key = None
+            if not any(
+                getattr(step, "hr_low", None) is not None
+                or (
+                    isinstance(step, Intervals)
+                    and any(value is not None for value in (step.on_hr_low, step.on_hr_high, step.off_hr_low, step.off_hr_high))
+                )
+                for step in workout.steps
+            ):
+                legacy_content = render_zwo(workout)
+                legacy_key = hashlib.sha256(planned_date.isoformat().encode() + b"\0" + legacy_content).hexdigest()
+            if legacy_key is not None and legacy_key in receipts:
+                # Preserve pre-FIT receipts before attempting FIT rendering.
+                return {**receipts[legacy_key], "idempotent_replay": True}
+            content = render_fit(workout)
+            key = hashlib.sha256(planned_date.isoformat().encode() + b"\0" + content).hexdigest()
             if key in receipts:
                 return {**receipts[key], "idempotent_replay": True}
             result = await self.api.create_workout(content, planned_date)
@@ -109,7 +125,7 @@ class Service:
         if not confirm:
             raise ValueError("Mutation refused: set confirm=true")
         path_id = _workout_path_id(workout_id)
-        return await self.api.update_workout(path_id, render_zwo(workout), planned_date)
+        return await self.api.update_workout(path_id, render_fit(workout), planned_date)
 
     async def delete(self, workout_id: str, confirm: bool) -> dict:
         if not confirm:
@@ -137,7 +153,7 @@ def build_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = N
 
     @mcp.tool()
     async def hammerhead_create_workout(workout: Workout, planned_date: date, confirm: bool = False) -> dict:
-        """Upload a ZWO workout. Requires confirm=true; exact duplicates replay locally."""
+        """Upload a FIT workout. Requires confirm=true; exact duplicates replay locally."""
         return await service.create(workout, planned_date, confirm)
 
     @mcp.tool()

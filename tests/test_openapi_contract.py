@@ -37,7 +37,7 @@ async def test_create_uses_documented_operation_and_query_name(tmp_path: Path):
     requests: list[httpx.Request] = []
     client, http = client_for(tmp_path, requests)
     try:
-        await client.create_workout(b"<workout_file/>", date(2027, 1, 2))
+        await client.create_workout(b"fitness", date(2027, 1, 2))
         assert len(requests) == 1
         request = requests[0]
         assert request.method == "POST"
@@ -58,7 +58,7 @@ async def test_invalid_operation_is_rejected_before_http(tmp_path: Path, monkeyp
     monkeypatch.setattr(api, "_operation", lambda method, path, document: (_ for _ in ()).throw(HammerheadAPIError("not documented")))
     try:
         with pytest.raises(HammerheadAPIError, match="not documented"):
-            await client.create_workout(b"<workout_file/>", date(2027, 1, 2))
+            await client.create_workout(b"fitness", date(2027, 1, 2))
         assert requests == []
     finally:
         await http.aclose()
@@ -73,7 +73,7 @@ def test_request_spec_uses_documented_path_query_and_binary_field():
         "method": "POST",
         "path": "/workouts/file",
         "query": {"plannedDate": "2027-01-02"},
-        "files": {"file": ("workout.zwo", b"workout", "application/xml")},
+        "files": {"file": ("workout.fit", b"workout", "application/vnd.ant.fit")},
     }
     updated = api._request_spec("PUT", "/workouts/w-1/file", planned_date=date(2027, 1, 3), content=b"workout", document=document)
     assert updated["path"] == "/workouts/w-1/file"

@@ -12,7 +12,7 @@ from hammerhead_karoo_mcp import auth
 from hammerhead_karoo_mcp.api import HammerheadAPIError
 from hammerhead_karoo_mcp.auth import TokenStore
 from hammerhead_karoo_mcp.server import Service, Settings, build_app
-from hammerhead_karoo_mcp.workouts import Workout, render_zwo
+from hammerhead_karoo_mcp.workouts import Workout, render_fit
 
 
 class FakeAPI:
@@ -63,9 +63,9 @@ async def test_corrupt_receipts_block_create_without_changing_file(tmp_path: Pat
     api = FakeAPI()
     path = tmp_path / "create-receipts.json"
     service = Service(api=api, oauth=None, receipts_path=path)
-    workout = Workout.model_validate({"name": "Tempo", "steps": [{"type": "free_ride", "duration_seconds": 60}]})
+    workout = Workout.model_validate({"name": "Tempo", "steps": [{"type": "steady", "duration_seconds": 60, "power": 0.8}]})
     planned_date = date(2027, 1, 2)
-    key = sha256(planned_date.isoformat().encode() + b"\0" + render_zwo(workout)).hexdigest()
+    key = sha256(planned_date.isoformat().encode() + b"\0" + render_fit(workout)).hexdigest()
     contents = contents.replace(b"$key", key.encode())
     path.write_bytes(contents)
 
@@ -94,7 +94,7 @@ async def test_unrecordable_create_preserves_saved_receipts(tmp_path: Path, payl
 
     api = SimpleNamespace(create_workout=create_workout)
     service = Service(api=api, oauth=None, receipts_path=path)
-    workout = Workout.model_validate({"name": "Tempo", "steps": [{"type": "free_ride", "duration_seconds": 60}]})
+    workout = Workout.model_validate({"name": "Tempo", "steps": [{"type": "steady", "duration_seconds": 60, "power": 0.8}]})
     first = await service.create(workout, first_date, True)
     previous_receipts = path.read_bytes()
 

@@ -135,7 +135,7 @@ def _request_spec(
         file_properties = [name for name, value in properties.items() if isinstance(value, dict) and value.get("format") == "binary"]
         if len(file_properties) != 1:
             raise HammerheadAPIError("Workout upload must have exactly one binary field")
-        files = {file_properties[0]: ("workout.zwo", content, "application/xml")}
+        files = {file_properties[0]: ("workout.fit", content, "application/vnd.ant.fit")}
     elif body is not None:
         raise HammerheadAPIError("Operation requires an upload body")
 

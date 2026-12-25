@@ -153,21 +153,26 @@ def test_ct_uses_devscripts_alpine_unprivileged_conventions(tmp_path: Path) -> N
 
 
 def test_install_is_native_openrc_and_runs_as_non_root(tmp_path: Path) -> None:
-    install = (emit(tmp_path) / "install/hammerhead-karoo-mcp-install.sh").read_text()
+    output = emit(tmp_path)
+    install = (output / "install/hammerhead-karoo-mcp-install.sh").read_text()
+    unit = (ROOT / "native/openrc/hammerhead-karoo-mcp").read_text()
+    helper = (ROOT / "native/openrc/hammerhead-karoo-mcp-reconfigure").read_text()
     assert "setup_alpine()" in install
     assert "run_os_setup" in install
     assert "setup_uv" in install
     assert "uv sync --frozen --no-dev" in install
     assert "hammerhead-karoo-mcp-setup" in install
     assert install.index("uv sync --frozen --no-dev") < install.index("hammerhead-karoo-mcp-setup")
-    assert "#!/sbin/openrc-run" in install
-    assert 'supervisor="supervise-daemon"' in install
-    assert 'command_user="hammerhead-karoo-mcp:hammerhead-karoo-mcp"' in install
-    assert 'command="/opt/hammerhead-karoo-mcp/.venv/bin/hammerhead-karoo-mcp"' in install
-    assert 'export UV_PYTHON_INSTALL_DIR="/opt/hammerhead-karoo-mcp-python"' in install
-    assert "start_pre()" in install
+    assert unit.startswith("#!/sbin/openrc-run")
+    assert 'supervisor="supervise-daemon"' in unit
+    assert 'command_user="hammerhead-karoo-mcp:hammerhead-karoo-mcp"' in unit
+    assert 'command="/opt/hammerhead-karoo-mcp/.venv/bin/hammerhead-karoo-mcp"' in unit
+    assert 'export UV_PYTHON_INSTALL_DIR="/opt/hammerhead-karoo-mcp-python"' in helper
+    assert "start_pre()" in unit
     assert "rc-update add hammerhead-karoo-mcp default" in install
     assert "rc-service hammerhead-karoo-mcp start" in install
+    assert "install -m 0755 native/openrc/hammerhead-karoo-mcp /etc/init.d/hammerhead-karoo-mcp" in install
+    assert "install -m 0755 native/openrc/hammerhead-karoo-mcp-reconfigure /usr/local/sbin/hammerhead-karoo-mcp-reconfigure" in install
     assert "systemctl" not in install
     assert "docker" not in install.lower()
     assert "pip install" not in install
@@ -193,6 +198,7 @@ def test_install_detects_ip_before_setup_and_refreshes_openrc_url(tmp_path: Path
     output = emit(tmp_path)
     install = (output / "install/hammerhead-karoo-mcp-install.sh").read_text()
     ct = (output / "ct/hammerhead-karoo-mcp.sh").read_text()
+    unit = (ROOT / "native/openrc/hammerhead-karoo-mcp").read_text()
     detector = "ip -4 -o addr show dev eth0"
     setup_command = ".venv/bin/hammerhead-karoo-mcp-setup"
     assert detector in install
@@ -201,7 +207,7 @@ def test_install_detects_ip_before_setup_and_refreshes_openrc_url(tmp_path: Path
     assert 'HAMMERHEAD_CLIENT_ID="${var_client_id:-}"' in install
     assert 'HAMMERHEAD_CLIENT_SECRET="${var_client_secret:-}"' in install
     assert '--non-interactive' in install
-    assert 'HAMMERHEAD_PUBLIC_BASE_URL="http://${LXC_IP}:${public_port}"' in install
+    assert 'HAMMERHEAD_PUBLIC_BASE_URL="http://${LXC_IP}:${public_port}"' in unit
     assert "http://${LXC_IP}:3001/oauth/callback" in install
     assert "http://${LXC_IP}:3001/mcp" in install
     assert "http://${LXC_IP}:3001/health" in install
@@ -216,11 +222,13 @@ def test_install_detects_ip_before_setup_and_refreshes_openrc_url(tmp_path: Path
 def test_installer_creates_root_only_reconfiguration_command(tmp_path: Path) -> None:
     install = (emit(tmp_path) / "install/hammerhead-karoo-mcp-install.sh").read_text()
     assert "install -d -m 0755 /usr/local/sbin" in install
-    assert install.index("install -d -m 0755 /usr/local/sbin") < install.index(">/usr/local/sbin/hammerhead-karoo-mcp-reconfigure")
-    assert "/usr/local/sbin/hammerhead-karoo-mcp-reconfigure" in install
-    assert '"$(id -u)" -ne 0' in install
-    assert "hammerhead-karoo-mcp-setup" in install
-    assert "chmod 0755 /usr/local/sbin/hammerhead-karoo-mcp-reconfigure" in install
+    assert install.index("install -d -m 0755 /usr/local/sbin") < install.index(
+        "install -m 0755 native/openrc/hammerhead-karoo-mcp-reconfigure /usr/local/sbin/hammerhead-karoo-mcp-reconfigure"
+    )
+    assert "native/openrc/hammerhead-karoo-mcp-reconfigure" in install
+    helper = (ROOT / "native/openrc/hammerhead-karoo-mcp-reconfigure").read_text()
+    assert '"$(id -u)" -ne 0' in helper
+    assert "hammerhead-karoo-mcp-setup" in helper
 
 
 def test_templates_and_output_contain_no_embedded_credentials(tmp_path: Path) -> None:

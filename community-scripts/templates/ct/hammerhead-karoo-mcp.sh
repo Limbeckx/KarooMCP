@@ -38,8 +38,12 @@ update_alpine() { (
  local lock_dir="${app_dir}.update-lock"
  local python_dir="/opt/hammerhead-karoo-mcp-python"
  local config_file="/etc/hammerhead-karoo-mcp.env"
+ local unit_file="/etc/init.d/hammerhead-karoo-mcp"
+ local helper_file="/usr/local/sbin/hammerhead-karoo-mcp-reconfigure"
  local config_mode health_url
  local config_backup=""
+ local openrc_backup=""
+ local openrc_refresh_attempted=0
  local swapped=0
  local start_attempted=0
 
@@ -73,37 +77,77 @@ update_alpine() { (
 
  rollback_update() {
   local message=$1 restore_file=""
-  local recovery="Private configuration backup kept at $config_backup"
+  local recovery=""
+  update_recovery() {
+   recovery=""
+   if [[ -n "$config_backup" && -e "$config_backup" ]]; then
+    recovery="Private configuration backup kept at $config_backup"
+   fi
+   if [[ -n "$openrc_backup" && -e "$openrc_backup" ]]; then
+    if [[ -n "$recovery" ]]; then recovery="$recovery; "; fi
+    recovery="$recovery Private OpenRC backup kept at $openrc_backup"
+   fi
+   recovery="${recovery:-No private backup remains}"
+  }
+  rollback_error() {
+   local error_message=$1
+   update_recovery
+   msg_error "$error_message; $recovery"
+  }
+  local stop_failed=0
   if [[ "$start_attempted" == "1" ]] && ! rc-service hammerhead-karoo-mcp stop; then
-   msg_error "$message; could not stop the candidate; previous runtime kept at $previous_dir. $recovery"
+   stop_failed=1
+  fi
+  if [[ "$openrc_refresh_attempted" == "1" && -n "$openrc_backup" ]]; then
+   local restore_failed=0
+   if ! install -d -m 0755 "$(dirname "$unit_file")" "$(dirname "$helper_file")"; then
+    restore_failed=1
+   fi
+   if ! cp -p "$openrc_backup/unit" "$unit_file"; then
+    restore_failed=1
+   fi
+   if ! cp -p "$openrc_backup/helper" "$helper_file"; then
+    restore_failed=1
+   fi
+   if ((restore_failed)); then
+    rollback_error "$message; could not restore the previous OpenRC files"
+    return 1
+   fi
+  fi
+  if ((stop_failed)); then
+   rollback_error "$message; could not stop the candidate; previous runtime kept at $previous_dir"
    return 1
   fi
   if [[ "$swapped" == "1" ]]; then
    if ! rm -rf "$app_dir"; then
-    msg_error "$message; incomplete installation could not be removed; previous runtime kept at $previous_dir. $recovery"
+    rollback_error "$message; incomplete installation could not be removed; previous runtime kept at $previous_dir"
     return 1
    fi
    if ! mv "$previous_dir" "$app_dir"; then
-    msg_error "$message; could not restore the previous runtime from $previous_dir. $recovery"
+    rollback_error "$message; could not restore the previous runtime from $previous_dir"
     return 1
    fi
    if ! restore_file="$(mktemp "${config_file}.update-restore.XXXXXX")" ||
     ! cat "$config_backup" >"$restore_file" || ! mv -fT "$restore_file" "$config_file"; then
     if [[ -n "$restore_file" ]]; then rm -f "$restore_file" || true; fi
-    msg_error "$message; could not restore the previous configuration. $recovery"
+    rollback_error "$message; could not restore the previous configuration"
     return 1
    fi
   fi
   if ! rc-service hammerhead-karoo-mcp start; then
-   msg_error "$message; previous service could not be restarted. $recovery"
+   rollback_error "$message; previous service could not be restarted"
    return 1
   fi
   if ! wait_for_health; then
-   msg_error "$message; previous service did not pass its health check. $recovery"
+   rollback_error "$message; previous service did not pass its health check"
    return 1
   fi
   if ! rm -f "$config_backup"; then
-   msg_error "$message; previous installation restored and healthy. $recovery"
+   rollback_error "$message; previous installation restored and healthy but the configuration backup could not be removed"
+   return 1
+  fi
+  if [[ -n "$openrc_backup" ]] && ! rm -rf "$openrc_backup"; then
+   rollback_error "$message; previous installation restored and healthy but the OpenRC backup could not be removed"
    return 1
   fi
   msg_error "$message; previous installation restored and healthy"
@@ -174,6 +218,19 @@ update_alpine() { (
   msg_error "Could not back up the native environment; previous installation left unchanged"
   return 1
  fi
+ if [[ ! -f "$unit_file" || ! -f "$helper_file" || -L "$unit_file" || -L "$helper_file" ]]; then
+  rm -f "$config_backup" || true
+  msg_error "The existing native OpenRC files must be regular files; previous installation left unchanged"
+  return 1
+ fi
+ if ! openrc_backup="$(mktemp -d /opt/hammerhead-karoo-mcp.openrc-backup.XXXXXX)" ||
+  ! cp -p "$unit_file" "$openrc_backup/unit" ||
+  ! cp -p "$helper_file" "$openrc_backup/helper"; then
+  if [[ -n "$openrc_backup" ]]; then rm -rf "$openrc_backup" || true; fi
+  rm -f "$config_backup" || true
+  msg_error "Could not back up the native OpenRC files; previous installation left unchanged"
+  return 1
+ fi
  if ! rc-service hammerhead-karoo-mcp stop; then
   rollback_update "Could not stop the previous service" || return 1
  fi
@@ -192,6 +249,18 @@ update_alpine() { (
   ! chown root:root "$config_file" || ! chmod 0600 "$config_file"; then
   rollback_update "Could not install the Hammerhead Karoo MCP update" || return 1
  fi
+ if [[ ! -f "$app_dir/native/openrc/hammerhead-karoo-mcp" || ! -f "$app_dir/native/openrc/hammerhead-karoo-mcp-reconfigure" ||
+  -L "$app_dir/native/openrc/hammerhead-karoo-mcp" || -L "$app_dir/native/openrc/hammerhead-karoo-mcp-reconfigure" ]]; then
+  rollback_update "The update archive does not contain both canonical OpenRC files" || return 1
+ fi
+ if ! install -d -m 0755 "$(dirname "$unit_file")" "$(dirname "$helper_file")"; then
+  rollback_update "Could not prepare the native OpenRC directories" || return 1
+ fi
+ openrc_refresh_attempted=1
+ if ! install -m 0755 "$app_dir/native/openrc/hammerhead-karoo-mcp" "$unit_file" ||
+  ! install -m 0755 "$app_dir/native/openrc/hammerhead-karoo-mcp-reconfigure" "$helper_file"; then
+  rollback_update "Could not refresh the native OpenRC files" || return 1
+ fi
  start_attempted=1
  if ! rc-service hammerhead-karoo-mcp start || ! wait_for_health; then
   rollback_update "Update failed to start or pass its health check" || return 1
@@ -202,6 +271,10 @@ update_alpine() { (
  fi
  if ! rm -f "$config_backup"; then
   msg_error "Update is healthy, but the temporary configuration backup could not be removed"
+  return 1
+ fi
+ if [[ -n "$openrc_backup" ]] && ! rm -rf "$openrc_backup"; then
+  msg_error "Update is healthy, but the temporary OpenRC backup could not be removed"
   return 1
  fi
  msg_ok "Updated Hammerhead Karoo MCP"

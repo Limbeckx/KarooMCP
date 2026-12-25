@@ -109,7 +109,7 @@ Stop the server before reconfiguring and use the same environment file and data 
 
 The setup command configures the server's local `HAMMERHEAD_PUBLIC_BASE_URL`; it cannot change the developer application in Hammerhead. Hammerhead's documented API has no endpoint for registered redirect URLs, so you must register the displayed exact callback in Hammerhead's developer dashboard.
 
-For production, run under OpenRC or another supervisor as an unprivileged user, keep `data/` private, and terminate TLS at a trusted LAN reverse proxy if the network is not fully trusted. The Community Scripts OpenRC service recalculates automatic URLs from `eth0` at start and preserves fixed URLs. Existing guests using an older OpenRC unit and reconfigure helper need to refresh those files separately; see the [native update notes](community-scripts/README.md#native-updates-and-existing-installations). If DHCP changes an automatic URL, update the Hammerhead callback registration; a static lease is recommended.
+For production, run under OpenRC or another supervisor as an unprivileged user, keep `data/` private, and terminate TLS at a trusted LAN reverse proxy if the network is not fully trusted. The Community Scripts OpenRC service recalculates automatic URLs from `eth0` at start and preserves fixed URLs. Native updates refresh the installed OpenRC unit and reconfigure helper from the application archive and restore the previous copies if activation fails; see the [native update notes](community-scripts/README.md#native-updates-and-existing-installations). If DHCP changes an automatic URL, update the Hammerhead callback registration; a static lease is recommended.
 
 ## Development and lock strategy
 

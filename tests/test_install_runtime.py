@@ -36,6 +36,12 @@ def run_install(tmp_path: Path, rendered: bool, *render_args: str, revision: str
     fixture.mkdir()
     (fixture / "README.md").write_text("Fixture archive\n")
     (fixture / "README.md").chmod(0o600)
+    (fixture / "native/openrc").mkdir(parents=True)
+    for name in ("hammerhead-karoo-mcp", "hammerhead-karoo-mcp-reconfigure"):
+        canonical = (ROOT / "native/openrc" / name).read_text()
+        for path in fixture_paths:
+            canonical = canonical.replace(path, f"{tmp_path}{path}")
+        (fixture / "native/openrc" / name).write_text(canonical)
     harness = tmp_path / "run-install.sh"
     harness.write_text(r'''#!/usr/bin/env bash
 set -Eeo pipefail
@@ -144,6 +150,12 @@ def test_fresh_install_normalizes_runtime_modes_for_an_unprivileged_service(tmp_
     for executable in (app / ".venv/bin/hammerhead-karoo-mcp", app / ".venv/bin/hammerhead-karoo-mcp-setup", python / "bin/python3.12"):
         assert stat.S_IMODE(executable.stat().st_mode) == 0o755
     assert f"root:root {app} {python}" in (tmp_path / "chown-calls").read_text()
+    assert (tmp_path / "etc/init.d/hammerhead-karoo-mcp").read_bytes() == (
+        tmp_path / "archive/native/openrc/hammerhead-karoo-mcp"
+    ).read_bytes()
+    assert (tmp_path / "usr/local/sbin/hammerhead-karoo-mcp-reconfigure").read_bytes() == (
+        tmp_path / "archive/native/openrc/hammerhead-karoo-mcp-reconfigure"
+    ).read_bytes()
     assert stat.S_IMODE((tmp_path / "var/lib/hammerhead-karoo-mcp").stat().st_mode) == 0o700
     assert stat.S_IMODE((tmp_path / "etc/hammerhead-karoo-mcp.env").stat().st_mode) == 0o600
 

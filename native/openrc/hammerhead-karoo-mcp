@@ -1,0 +1,48 @@
+#!/sbin/openrc-run
+name="Hammerhead Karoo MCP"
+description="Hammerhead Karoo workout MCP server"
+command="/opt/hammerhead-karoo-mcp/.venv/bin/hammerhead-karoo-mcp"
+command_user="hammerhead-karoo-mcp:hammerhead-karoo-mcp"
+directory="/opt/hammerhead-karoo-mcp"
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=0
+
+start_pre() {
+ set -a
+ . /etc/hammerhead-karoo-mcp.env || return 1
+ set +a
+ public_port="${HAMMERHEAD_PORT:-3001}"
+ case "${HAMMERHEAD_PUBLIC_BASE_URL_AUTO-}" in
+  0) return 0 ;;
+  1) ;;
+  '')
+   # Old setup generated exactly http://<non-loopback IPv4>:<configured port>.
+   case "${HAMMERHEAD_PUBLIC_BASE_URL:-}" in
+    "") ;;
+    http://*:"$public_port")
+     legacy_ip="${HAMMERHEAD_PUBLIC_BASE_URL#http://}"
+     if ! printf '%s\n' "${legacy_ip%:*}" | awk -F. '
+       NF != 4 || $1 == 127 || $0 == "0.0.0.0" { exit 1 }
+       { for (i = 1; i <= 4; i++)
+           if ($i !~ /^[0-9]+$/ || $i ~ /^0[0-9]/ || $i > 255) exit 1 }
+       END { if (NR != 1) exit 1 }'; then
+      return 0
+     fi
+     ;;
+    *) return 0 ;;
+   esac
+   ;;
+  *) eerror "HAMMERHEAD_PUBLIC_BASE_URL_AUTO must be 0 or 1"; return 1 ;;
+ esac
+ LXC_IP="$(ip -4 -o addr show dev eth0 | awk 'NR == 1 {split($4, address, "/"); print address[1]}')"
+ if [ -z "$LXC_IP" ]; then
+  eerror "Could not derive the current eth0 IPv4 address"
+  return 1
+ fi
+ export HAMMERHEAD_PUBLIC_BASE_URL="http://${LXC_IP}:${public_port}"
+}
+
+depend() {
+ need net
+}

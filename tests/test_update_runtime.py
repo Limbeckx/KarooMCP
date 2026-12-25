@@ -25,6 +25,8 @@ def load_update_function(tmp_path: Path, monkeypatch=None, *, rendered: bool = F
     function = match.group(0)
     function = function.replace("/opt/hammerhead-karoo-mcp", str(tmp_path / "opt/hammerhead-karoo-mcp"))
     function = function.replace("/etc/hammerhead-karoo-mcp.env", str(tmp_path / "env"))
+    function = function.replace("/etc/init.d/hammerhead-karoo-mcp", str(tmp_path / "etc/init.d/hammerhead-karoo-mcp"))
+    function = function.replace("/usr/local/sbin/hammerhead-karoo-mcp-reconfigure", str(tmp_path / "usr/local/sbin/hammerhead-karoo-mcp-reconfigure"))
     path = tmp_path / "update-function.sh"
     path.write_text(function)
     return path
@@ -86,8 +88,13 @@ SETUP=${3:-}
 mkdir -p "$ROOT/opt/hammerhead-karoo-mcp" "$ROOT/fixture"
 printf old >"$ROOT/opt/hammerhead-karoo-mcp/version"
 printf new >"$ROOT/fixture/version"
-mkdir -p "$ROOT/fixture/native"
+mkdir -p "$ROOT/fixture/native/openrc"
 cp "$FIXTURE_PREFLIGHT" "$ROOT/fixture/native/update_preflight.py"
+cp "$FIXTURE_OPENRC_UNIT" "$ROOT/fixture/native/openrc/hammerhead-karoo-mcp"
+cp "$FIXTURE_OPENRC_RECONFIGURE" "$ROOT/fixture/native/openrc/hammerhead-karoo-mcp-reconfigure"
+mkdir -p "$ROOT/etc/init.d" "$ROOT/usr/local/sbin"
+printf old-unit >"$ROOT/etc/init.d/hammerhead-karoo-mcp"
+printf old-helper >"$ROOT/usr/local/sbin/hammerhead-karoo-mcp-reconfigure"
 chmod 0600 "$ROOT/fixture/version"
 if [[ $SETUP == stale-backup ]]; then
  printf only-recovery-copy >"$ROOT/opt/hammerhead-karoo-mcp.env.update-backup"
@@ -129,6 +136,10 @@ rm() {
     printf 'rollback-remove-attempted\n' >>"$ROOT/rm-calls"
     return 49
   fi
+  if [[ $FAILURE == @(openrc-cleanup|unhealthy-openrc-cleanup) && $1 == -rf && $2 == "$ROOT/opt/hammerhead-karoo-mcp.openrc-backup."* ]]; then
+    printf 'openrc-cleanup-attempted\n' >>"$ROOT/rm-calls"
+    return 52
+  fi
   if [[ $FAILURE == overlap-rollback && $1 == -f && $2 == "$ROOT/opt/hammerhead-karoo-mcp.env.update-backup."* ]]; then
     run_contender
   fi
@@ -147,6 +158,14 @@ uv() {
   printf '#!/bin/sh\nexit 0\n' >.venv/bin/hammerhead-karoo-mcp
   chmod 0100 .venv/bin/hammerhead-karoo-mcp
   chmod 0700 .venv
+}
+install() {
+  printf 'install %s\n' "$*" >>"$ROOT/install-calls"
+  if [[ $FAILURE == refresh-helper && $* == *native/openrc/hammerhead-karoo-mcp-reconfigure* ]]; then
+    printf 'partial-helper-write\n' >"${!#}"
+    return 47
+  fi
+  command install "$@"
 }
 chown() {
   printf '%s\n' "$*" >>"$ROOT/chown-calls"
@@ -214,7 +233,7 @@ curl() {
   fi
   printf '%s %s\n' "$version" "$backups" >>"$ROOT/health-versions"
   [[ $FAILURE == rollback-health ]] && return 22
-  [[ $FAILURE == @(unhealthy|rollback-stop) && $version == new ]] && return 22
+  [[ $FAILURE == @(unhealthy|unhealthy-openrc-cleanup|rollback-stop) && $version == new ]] && return 22
   if [[ $* == *' -o /dev/null '* ]]; then
     printf 200
   elif [[ $FAILURE == wrong-health-body && $version == new ]]; then
@@ -233,6 +252,8 @@ update_alpine
     env = os.environ.copy()
     env["ROOT"] = str(tmp_path)
     env["FIXTURE_PREFLIGHT"] = str(ROOT / "native/update_preflight.py")
+    env["FIXTURE_OPENRC_UNIT"] = str(ROOT / "native/openrc/hammerhead-karoo-mcp")
+    env["FIXTURE_OPENRC_RECONFIGURE"] = str(ROOT / "native/openrc/hammerhead-karoo-mcp-reconfigure")
     env["PYTHON_TEST_DOUBLE"] = sys.executable
     env["MANAGED_PYTHON_DOUBLE"] = sys.executable
     env["EXPECTED_HEALTH_URL"] = health_url
@@ -283,6 +304,29 @@ def backups(tmp_path: Path) -> list[Path]:
 
 
 @pytest.mark.parametrize("rendered", [False, True])
+def test_update_restores_previous_openrc_files_after_partial_refresh(tmp_path: Path, rendered: bool) -> None:
+    result = run_update(tmp_path, load_update_function(tmp_path, rendered=rendered), "refresh-helper")
+
+    assert result.returncode != 0
+    assert (tmp_path / "etc/init.d/hammerhead-karoo-mcp").read_bytes() == b"old-unit"
+    assert (tmp_path / "usr/local/sbin/hammerhead-karoo-mcp-reconfigure").read_bytes() == b"old-helper"
+    assert (tmp_path / "opt/hammerhead-karoo-mcp/version").read_text() == "old"
+    assert not list((tmp_path / "opt").glob("hammerhead-karoo-mcp.openrc-backup.*"))
+
+
+def test_update_refreshes_openrc_unit_and_reconfigure_helper(tmp_path: Path) -> None:
+    result = run_update(tmp_path, load_update_function(tmp_path))
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "etc/init.d/hammerhead-karoo-mcp").read_bytes() == (
+        ROOT / "native/openrc/hammerhead-karoo-mcp"
+    ).read_bytes()
+    assert (tmp_path / "usr/local/sbin/hammerhead-karoo-mcp-reconfigure").read_bytes() == (
+        ROOT / "native/openrc/hammerhead-karoo-mcp-reconfigure"
+    ).read_bytes()
+
+
+@pytest.mark.parametrize("rendered", [False, True])
 @pytest.mark.parametrize("failure", ["overlap-before-swap", "overlap-rollback"])
 def test_update_rejects_a_contender_before_it_touches_the_runtime(tmp_path: Path, rendered: bool, failure: str) -> None:
     result = run_update(tmp_path, load_update_function(tmp_path, rendered=rendered), failure, revision=COMMIT)
@@ -323,22 +367,28 @@ def test_update_never_fetches_archive_with_invalid_commit(tmp_path: Path, revisi
 
 
 @pytest.mark.parametrize("rendered", [False, True])
-@pytest.mark.parametrize("failure", ["rollback-start", "rollback-health", "rollback-stop", "restore-move"])
+@pytest.mark.parametrize("failure", ["rollback-start", "rollback-health", "rollback-stop", "restore-move", "rollbackremove"])
 def test_update_keeps_private_config_when_rollback_is_not_verified(tmp_path: Path, rendered: bool, failure: str) -> None:
     result = run_update(tmp_path, load_update_function(tmp_path, rendered=rendered), failure, config_mode=0o644)
     assert result.returncode != 0
     (backup,) = backups(tmp_path)
+    (openrc_backup,) = list((tmp_path / "opt").glob("hammerhead-karoo-mcp.openrc-backup.*"))
     assert stat.S_IMODE(backup.stat().st_mode) == 0o600
     assert backup.read_bytes() == (tmp_path / "expected-env").read_bytes()
     assert str(backup) in result.stderr
+    assert str(openrc_backup) in result.stderr
+    assert (tmp_path / "etc/init.d/hammerhead-karoo-mcp").read_bytes() == b"old-unit"
+    assert (tmp_path / "usr/local/sbin/hammerhead-karoo-mcp-reconfigure").read_bytes() == b"old-helper"
     assert "previous installation restored and healthy" not in result.stderr
     service_calls = (tmp_path / "service-calls").read_text().splitlines()
     active = tmp_path / "opt/hammerhead-karoo-mcp/version"
     previous = tmp_path / "opt/hammerhead-karoo-mcp.old/version"
-    if failure == "rollback-stop":
+    if failure in {"rollback-stop", "rollbackremove"}:
         assert service_calls[-1] == "hammerhead-karoo-mcp stop new"
         assert active.read_text() == "new"
         assert previous.read_text() == "old"
+        if failure == "rollbackremove":
+            assert "rollback-remove-attempted" in (tmp_path / "rm-calls").read_text()
     elif failure == "restore-move":
         assert "restore-move-attempted" in (tmp_path / "mv-calls").read_text()
         assert not active.exists()
@@ -348,6 +398,16 @@ def test_update_keeps_private_config_when_rollback_is_not_verified(tmp_path: Pat
         assert active.read_text() == "old"
         if failure == "rollback-health":
             assert "old retained" in (tmp_path / "health-versions").read_text().splitlines()
+
+
+def test_rollback_reports_only_the_openrc_backup_that_remains(tmp_path: Path) -> None:
+    result = run_update(tmp_path, load_update_function(tmp_path), "unhealthy-openrc-cleanup")
+
+    assert result.returncode != 0
+    assert not backups(tmp_path)
+    (openrc_backup,) = list((tmp_path / "opt").glob("hammerhead-karoo-mcp.openrc-backup.*"))
+    assert str(openrc_backup) in result.stderr
+    assert "Private configuration backup kept at" not in result.stderr
 
 
 def test_rollback_removes_private_backup_only_after_old_listener_is_healthy(tmp_path: Path) -> None:

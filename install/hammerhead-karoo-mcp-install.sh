@@ -81,138 +81,18 @@ setup_alpine() {
  msg_ok "Configured Hammerhead Karoo MCP"
 
  install -d -m 0755 /usr/local/sbin
- cat <<'EOF' >/usr/local/sbin/hammerhead-karoo-mcp-reconfigure
-#!/bin/sh
-set -eu
-if [ "$(id -u)" -ne 0 ]; then
- echo "hammerhead-karoo-mcp-reconfigure must be run as root" >&2
- exit 1
-fi
-export UV_PYTHON_INSTALL_DIR="/opt/hammerhead-karoo-mcp-python"
-env_file=/etc/hammerhead-karoo-mcp.env
-setup_cli=/opt/hammerhead-karoo-mcp/.venv/bin/hammerhead-karoo-mcp-setup
-data_dir="$(
- "${setup_cli%/*}/python" -I - "$env_file" "$@" <<'PY'
-import os
-import pwd
-import stat
-import sys
-from pathlib import Path
-
-from hammerhead_karoo_mcp.setup import SetupError, _parser, _read_environment
-
-env_file = Path(sys.argv[1])
-environment = dict(os.environ)
-args = _parser(environment, fixed_env_format="shell").parse_args(["--env-file", sys.argv[1], *sys.argv[2:]])
-if args.env_file != env_file:
-    sys.exit("Native reconfigure does not allow overriding the fixed --env-file")
-try:
-    _, previous = _read_environment(env_file, env_format=args.env_format)
-except SetupError as exc:
-    sys.exit(f"Setup failed: {exc}")
-data_dir = args.data_dir or Path((previous | environment).get("HAMMERHEAD_DATA_DIR", "/var/lib/hammerhead-karoo-mcp"))
-error = ("HAMMERHEAD_DATA_DIR must be a pre-created absolute directory without symlinks or '..', "
-         "owned by hammerhead-karoo-mcp with mode 0700 and accessible to that account")
-try:
-    if not data_dir.is_absolute() or str(data_dir).splitlines() != [str(data_dir)] or data_dir != data_dir.resolve(strict=True):
-        sys.exit(error)
-    for suffix in ("", ".new", ".old", "-python", ".update-lock"):
-        runtime = Path("/opt/hammerhead-karoo-mcp" + suffix).resolve()
-        if data_dir.is_relative_to(runtime) or runtime.is_relative_to(data_dir):
-            sys.exit("HAMMERHEAD_DATA_DIR must not overlap any native runtime directory or update lock")
-    owner = pwd.getpwnam("hammerhead-karoo-mcp")
-    info = data_dir.stat()
-    if info.st_uid != owner.pw_uid or not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700:
-        sys.exit(error)
-    # Drop privileges in this probe only so the kernel checks parent traversal and directory access.
-    os.initgroups(owner.pw_name, owner.pw_gid)
-    os.setgid(owner.pw_gid)
-    os.setuid(owner.pw_uid)
-    if not os.access(data_dir, os.R_OK | os.W_OK | os.X_OK):
-        sys.exit(error)
-except (KeyError, OSError, RuntimeError, ValueError):
-    sys.exit(error)
-print(data_dir)
-PY
-)"
-case "$data_dir" in
- /*) ;;
- *) printf '%s\n' "$data_dir"; exit 0 ;; # argparse help
-esac
-unset HAMMERHEAD_DATA_DIR
-rc-service hammerhead-karoo-mcp stop
-restart_service() {
- status=$?
- trap - EXIT
- if [ "$status" -eq 3 ]; then
-  printf '%s\n' "Setup rollback is incomplete; the service was left stopped. Restore the reported private recovery backup before retrying." >&2
-  exit "$status"
- fi
- rc-service hammerhead-karoo-mcp start
-}
-trap restart_service EXIT
-# Pin the validated path for setup without passing it to OpenRC.
-HAMMERHEAD_DATA_DIR="$data_dir" PYTHONHOME= PYTHONPATH= PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 \
- "$setup_cli" --env-file "$env_file" --env-format shell "$@"
-chown root:root "$env_file"
-chmod 0600 "$env_file"
-trap - EXIT
-rc-service hammerhead-karoo-mcp start
-EOF
- chmod 0755 /usr/local/sbin/hammerhead-karoo-mcp-reconfigure
-
- msg_info "Creating OpenRC Service"
- cat <<'EOF' >/etc/init.d/hammerhead-karoo-mcp
-#!/sbin/openrc-run
-name="Hammerhead Karoo MCP"
-description="Hammerhead Karoo workout MCP server"
-command="/opt/hammerhead-karoo-mcp/.venv/bin/hammerhead-karoo-mcp"
-command_user="hammerhead-karoo-mcp:hammerhead-karoo-mcp"
-directory="/opt/hammerhead-karoo-mcp"
-supervisor="supervise-daemon"
-respawn_delay=5
-respawn_max=0
-
-start_pre() {
- set -a
- . /etc/hammerhead-karoo-mcp.env || return 1
- set +a
- public_port="${HAMMERHEAD_PORT:-3001}"
- case "${HAMMERHEAD_PUBLIC_BASE_URL_AUTO-}" in
-  0) return 0 ;;
-  1) ;;
-  '')
-   # Old setup generated exactly http://<non-loopback IPv4>:<configured port>.
-   case "${HAMMERHEAD_PUBLIC_BASE_URL:-}" in
-    "") ;;
-    http://*:"$public_port")
-     legacy_ip="${HAMMERHEAD_PUBLIC_BASE_URL#http://}"
-     if ! printf '%s\n' "${legacy_ip%:*}" | awk -F. '
-       NF != 4 || $1 == 127 || $0 == "0.0.0.0" { exit 1 }
-       { for (i = 1; i <= 4; i++)
-           if ($i !~ /^[0-9]+$/ || $i ~ /^0[0-9]/ || $i > 255) exit 1 }
-       END { if (NR != 1) exit 1 }'; then
-      return 0
-     fi
-     ;;
-    *) return 0 ;;
-   esac
-   ;;
-  *) eerror "HAMMERHEAD_PUBLIC_BASE_URL_AUTO must be 0 or 1"; return 1 ;;
- esac
- LXC_IP="$(ip -4 -o addr show dev eth0 | awk 'NR == 1 {split($4, address, "/"); print address[1]}')"
- if [ -z "$LXC_IP" ]; then
-  eerror "Could not derive the current eth0 IPv4 address"
+ if [[ ! -f native/openrc/hammerhead-karoo-mcp-reconfigure || -L native/openrc/hammerhead-karoo-mcp-reconfigure ]]; then
+  msg_error "The application archive does not contain the canonical reconfigure helper"
   return 1
  fi
- export HAMMERHEAD_PUBLIC_BASE_URL="http://${LXC_IP}:${public_port}"
-}
+ install -m 0755 native/openrc/hammerhead-karoo-mcp-reconfigure /usr/local/sbin/hammerhead-karoo-mcp-reconfigure
 
-depend() {
- need net
-}
-EOF
- chmod 0755 /etc/init.d/hammerhead-karoo-mcp
+ msg_info "Creating OpenRC Service"
+ if [[ ! -f native/openrc/hammerhead-karoo-mcp || -L native/openrc/hammerhead-karoo-mcp ]]; then
+  msg_error "The application archive does not contain the canonical OpenRC unit"
+  return 1
+ fi
+ install -m 0755 native/openrc/hammerhead-karoo-mcp /etc/init.d/hammerhead-karoo-mcp
  rc-update add hammerhead-karoo-mcp default
  rc-service hammerhead-karoo-mcp start
  msg_ok "Created OpenRC Service"
